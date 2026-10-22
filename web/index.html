@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Crash Out</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <style>
+    @font-face {
+      font-family: "CrashOutGame";
+      src: url("/api/font") format("truetype");
+      font-display: swap;
+    }
+  </style>
+</head>
+<body>
+  <div id="app">
+    <!-- SETUP (same options as window hotseat) -->
+    <section id="screen-home" class="screen">
+      <h1>CRASH OUT</h1>
+      <p class="lede">
+        Craft cards, then play vs bot or with friends online using a room code.
+        Multiplayer shuffles standard craftable cards between players; Mercy and all special cards stay with their creator.
+      </p>
+      <p class="sub" id="connection">Connecting…</p>
+
+      <div class="setup-form panel">
+        <div class="form-row">
+          <span class="form-label">Your name</span>
+          <input id="name" maxlength="20" value="Player" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">Match size</span>
+          <select id="match-size">
+            <option value="1">1 — vs bot</option>
+            <option value="2" selected>2 players</option>
+            <option value="3">3 players</option>
+            <option value="4">4 players</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <span class="form-label">Starting HP</span>
+          <input type="number" id="setup-hp" min="1" max="1000000" value="500" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">Power points / card</span>
+          <input type="number" id="setup-pp" min="1" max="999" value="100" />
+        </div>
+        <div class="form-row">
+          <span class="form-label">Max cards / deck</span>
+          <div class="deck-stepper">
+            <button type="button" id="deck-down" class="btn small">−</button>
+            <span id="setup-deck-label" class="deck-val">10</span>
+            <button type="button" id="deck-up" class="btn small">+</button>
+          </div>
+          <input type="hidden" id="setup-deck" value="10" />
+        </div>
+        <p id="setup-rules" class="hint rules"></p>
+      </div>
+
+      <div class="theme-row panel">
+        <span class="form-label">Theme</span>
+        <select id="theme-pick"></select>
+        <button type="button" id="btn-theme-random" class="art-btn" data-label="Random" data-palette="steal"></button>
+        <p id="theme-label" class="hint"></p>
+      </div>
+
+      <div class="network panel">
+        <p class="network-title">Online multiplayer</p>
+        <button id="btn-host" class="art-btn wide" data-label="Host room" data-palette="selected"></button>
+        <div class="join-row">
+          <input id="room-code" maxlength="6" inputmode="numeric" pattern="[0-9]{6}" placeholder="6-DIGIT CODE" class="code" />
+          <button id="btn-join" class="art-btn" data-label="Join" data-palette="normal"></button>
+        </div>
+        <p class="hint" id="host-hint"></p>
+      </div>
+    </section>
+
+    <!-- LOBBY -->
+    <section id="screen-lobby" class="screen hidden">
+      <h1>CRASH OUT</h1>
+      <p class="banner">Room <span id="lobby-code" class="code-badge"></span></p>
+      <ul id="seat-list" class="seat-list"></ul>
+      <p class="hint" id="lobby-hint"></p>
+      <button id="btn-start-craft" class="art-btn wide hidden" data-label="Start Card Lab" data-palette="selected"></button>
+    </section>
+
+    <!-- CARD LAB -->
+    <section id="screen-craft" class="screen hidden">
+      <h1>Card Lab</h1>
+      <p class="banner" id="craft-slot"></p>
+      <p id="craft-rules" class="hint"></p>
+      <div class="panel craft-layout" id="craft-form">
+        <div class="unique-picks" id="unique-picks">
+          <canvas class="unique-card" data-u="steal" id="pick-steal" width="120" height="168" role="button" tabindex="0" aria-label="Steal"></canvas>
+          <canvas class="unique-card" data-u="heavy" id="pick-heavy" width="120" height="168" role="button" tabindex="0" aria-label="Heavy Hit"></canvas>
+          <canvas class="unique-card" data-u="shield" id="pick-shield" width="120" height="168" role="button" tabindex="0" aria-label="Shield"></canvas>
+          <canvas class="unique-card" data-u="poison" id="pick-poison" width="120" height="168" role="button" tabindex="0" aria-label="Poison"></canvas>
+          <canvas class="unique-card" data-u="exordia" id="pick-exordia" width="120" height="168" role="button" tabindex="0" aria-label="Exodia"></canvas>
+          <canvas class="unique-card" data-u="lava" id="pick-lava" width="120" height="168" role="button" tabindex="0" aria-label="Floor is Lava"></canvas>
+          <canvas class="unique-card" data-u="reaper" id="pick-reaper" width="120" height="168" role="button" tabindex="0" aria-label="Reaper"></canvas>
+          <canvas class="unique-card" data-u="vampire" id="pick-vampire" width="120" height="168" role="button" tabindex="0" aria-label="Vampire"></canvas>
+          <canvas class="unique-card" data-u="cure" id="pick-cure" width="120" height="168" role="button" tabindex="0" aria-label="Cure"></canvas>
+          <canvas class="unique-card" data-u="gamble" id="pick-gamble" width="120" height="168" role="button" tabindex="0" aria-label="Gamble"></canvas>
+        </div>
+        <label class="slider-label">Damage (rest = heal)
+          <input type="range" id="dmg-slider" min="0" max="100" value="50" />
+        </label>
+        <p id="split-preview" class="preview"></p>
+        <button id="btn-craft" class="art-btn wide" data-label="Craft card" data-palette="selected"></button>
+        <button id="btn-finish-craft" class="art-btn wide hidden" data-label="Finish Mercy" data-palette="heal"></button>
+      </div>
+      <div id="craft-deck" class="hand two-row"></div>
+      <p id="craft-waiting" class="hint hidden">Waiting for other players…</p>
+    </section>
+
+    <!-- PLAY -->
+    <section id="screen-play" class="screen hidden">
+      <h1>CRASH OUT</h1>
+      <div id="hud" class="hud"></div>
+      <p id="turn-banner" class="banner"></p>
+      <div id="hand" class="hand two-row"></div>
+      <div id="targets" class="targets hidden"></div>
+      <button id="btn-cancel-target" class="art-btn hidden" data-label="Cancel" data-palette="heavy_hit"></button>
+      <details class="log-box">
+        <summary>Log</summary>
+        <div id="play-log" class="log"></div>
+      </details>
+    </section>
+
+    <!-- GAME OVER -->
+    <section id="screen-over" class="screen hidden">
+      <h1 id="over-title">Game over</h1>
+      <p class="hint">Refresh the page for a new match.</p>
+      <div id="over-log" class="log"></div>
+    </section>
+
+    <p id="toast" class="toast hidden"></p>
+  </div>
+  <div id="card-tooltip" class="card-tooltip hidden" role="tooltip" aria-hidden="true">
+    <strong id="card-tooltip-title"></strong>
+    <span id="card-tooltip-description"></span>
+  </div>
+  <script src="/static/pixel.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

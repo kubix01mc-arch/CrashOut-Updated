@@ -1,0 +1,49 @@
+{
+  "format": "crash_out_deck",
+  "version": 1,
+  "name": "vj deck",
+  "power_points": 50,
+  "deck_size": 5,
+  "cards": [
+    {
+      "name": "Sanctuary",
+      "damage": 0,
+      "heal": 25,
+      "heal_any": false,
+      "steals": true,
+      "heavy_hit": false
+    },
+    {
+      "name": "Heavy Hit",
+      "damage": 50,
+      "heal": 0,
+      "heal_any": false,
+      "steals": false,
+      "heavy_hit": true
+    },
+    {
+      "name": "Allrounder",
+      "damage": 25,
+      "heal": 25,
+      "heal_any": false,
+      "steals": false,
+      "heavy_hit": false
+    },
+    {
+      "name": "Wrecker",
+      "damage": 50,
+      "heal": 0,
+      "heal_any": false,
+      "steals": false,
+      "heavy_hit": false
+    },
+    {
+      "name": "Mercy",
+      "damage": 0,
+      "heal": 25,
+      "heal_any": true,
+      "steals": false,
+      "heavy_hit": false
+    }
+  ]
+}
