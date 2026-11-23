@@ -43,8 +43,7 @@ from CrashOut_Resources import (
     make_solo_players,
     mark_card_played,
     next_alive_index,
-    resolve_card,
-    resolve_steal,
+    resolve_play,
     return_expired_borrows,
     stat_budget,
     tick_poisons_on_turn_start,
@@ -166,8 +165,7 @@ def create_card(
     heavy_hit = False
     if not steals and can_add_heavy_hit_card(existing):
         heavy_hit = prompt_yes_no(
-            "Add Heavy Hit? (+50% damage/heal, 2-turn cooldown, clears target "
-            "cooldowns for 2 turns; one per deck.)"
+            "Add Heavy Hit? (+50% damage/heal, 2-turn cooldown; one per deck.)"
         )
     exordia = False
     cloak = False
@@ -178,7 +176,10 @@ def create_card(
             exordia = True
         elif prompt_yes_no("Add Cloak? (delays your next 3 card uses, then all 3 fire at once)"):
             cloak = True
-        elif prompt_yes_no("Add Floor is Lava? (marks half of target's cards; marked cards deal 25% current HP)"):
+        elif prompt_yes_no(
+            "Add Floor is Lava? (marks half of target's cards, clears target "
+            "cooldowns for 2 turns; marked cards deal 25% current HP)"
+        ):
             lava = True
         elif prompt_yes_no("Add Joker? (randomly copies one of your own cards for one use at half stats; effects stay the same)"):
             joker = True
@@ -191,7 +192,11 @@ def create_card(
         elif cloak:
             print("This is Cloak — it suppresses your next 3 card uses, then fires all 3 together.")
         elif lava:
-            print("This is Floor is Lava — it marks half of the target's cards and deals 25% current HP if marked cards are used.")
+            print(
+                "This is Floor is Lava — it marks half of the target's cards, "
+                "clears their cooldowns for 2 turns, and deals 25% current HP "
+                "if marked cards are used."
+            )
         elif joker:
             print("This is Joker — it randomly copies one of your own cards for one use at half stats; its effects stay the same.")
         elif steals:
@@ -202,7 +207,7 @@ def create_card(
         elif heavy_hit:
             print(
                 f"Spend {power_points} power points on damage/heal. "
-                "Heavy Hit: +50% power, 2-turn cooldown, clears target cooldowns for 2 turns."
+                "Heavy Hit: +50% power, 2-turn cooldown."
             )
         else:
             print(f"Spend exactly {power_points} power points.")
@@ -295,7 +300,7 @@ def create_card(
         if card.steals:
             print("  -> Steal: takes 1 opponent card for 1 turn")
         if card.heavy_hit:
-            print("  -> Heavy Hit: +50% power, 2-turn cooldown, clears target cooldowns for 2 turns")
+            print("  -> Heavy Hit: +50% power, 2-turn cooldown")
         if card.shields:
             print(
                 f"  -> Shield: blocks next damage "
@@ -314,7 +319,10 @@ def create_card(
         if card.cloak:
             print("  -> Cloak: disables your next 3 card uses, then blasts all 3 together")
         if card.lava:
-            print("  -> Floor is Lava: marks half of target's cards; using marked cards deals 25% current HP")
+            print(
+                "  -> Floor is Lava: marks half of target's cards, clears target "
+                "cooldowns for 2 turns; using marked cards deals 25% current HP"
+            )
         if card.joker:
             print("  -> Joker: random one-use copy at half stats; copied effects stay the same")
         print()
@@ -515,17 +523,6 @@ def announce_play(player: Player, card: Card) -> None:
         )
 
 
-def resolve_steal_if_needed(
-    card: Card,
-    players: list[Player],
-    active: int,
-    target_idx: int,
-    borrows: list[ActiveBorrow],
-) -> None:
-    for line in resolve_steal(card, players, active, target_idx, borrows):
-        print(f"  -> {line}")
-
-
 def play_turn(
     players: list[Player],
     active: int,
@@ -575,9 +572,8 @@ def play_turn(
             announce_play(player, card)
             print(f"Targeted: {describe_target(card, players, active, target_idx)}")
             print("\n--- Resolve ---")
-            for line in resolve_card(card, players, active, target_idx, borrows):
+            for line in resolve_play(card, players, active, target_idx, borrows):
                 print(f"  -> {line}")
-            resolve_steal_if_needed(card, players, active, target_idx, borrows)
             print()
             print_status(players)
             turn_delay("Ending bot turn...")
@@ -612,9 +608,8 @@ def play_turn(
     else:
         print(f"Targeted: {describe_target(card, players, active, target_idx)}")
         print("\n--- Resolve ---")
-        for line in resolve_card(card, players, active, target_idx, borrows):
+        for line in resolve_play(card, players, active, target_idx, borrows):
             print(f"  -> {line}")
-        resolve_steal_if_needed(card, players, active, target_idx, borrows)
 
     print()
     print_status(players)

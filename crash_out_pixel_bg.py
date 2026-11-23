@@ -6,14 +6,14 @@ from __future__ import annotations
 import io
 import math
 import random
-import tkinter as tk
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import tkinter as tk
     from crash_out_themes import GameTheme
 
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image
 
     HAS_PIL = True
 except ImportError:
@@ -535,6 +535,8 @@ def _photo_from_grid_pil(
         canvas = Image.new("RGB", (width, height), grid[0][0] if rows and cols else (0, 0, 0))
         canvas.paste(img, (0, 0))
         img = canvas.crop((0, 0, width, height))
+    from PIL import ImageTk
+
     return ImageTk.PhotoImage(img)
 
 
@@ -545,6 +547,8 @@ def _photo_from_grid_tk(
     height: int,
 ) -> tk.PhotoImage:
     """Fallback without PIL — build a small image and zoom it."""
+    import tkinter as tk
+
     rows = len(grid)
     cols = len(grid[0]) if rows else 1
     photo = tk.PhotoImage(width=cols, height=rows)
@@ -588,6 +592,8 @@ def generate_theme_wallpaper(
             for x in range(logical_w):
                 pixels[x, y] = grid[y][x]
         img = img.resize((width, height), Image.Resampling.NEAREST)
+        from PIL import ImageTk
+
         return ImageTk.PhotoImage(img)
 
     cell = _cell_size(theme.card_style)

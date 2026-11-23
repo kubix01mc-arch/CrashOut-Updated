@@ -1,8 +1,11 @@
 (() => {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const wsUrl = `${proto}://${location.host}/ws`;
+  const RESUME_KEY = "crashout.resume";
 
   let ws = null;
+  let reconnectTimer = null;
+  let reconnectDelay = 1000;
   let token = null;
   let hostToken = null;
   let state = null;
@@ -13,6 +16,33 @@
   const queryJoinCode = query.get("join") || "";
   const requestedJoinCode = /^[0-9]{6}$/.test(queryJoinCode) ? queryJoinCode : "";
   const requestedPlayerName = query.get("name");
+
+  function readResumeInfo() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(RESUME_KEY) || "null");
+      if (saved && /^[0-9]{6}$/.test(saved.code) && saved.token) return saved;
+    } catch {
+      // Discard malformed per-tab resume data.
+    }
+    sessionStorage.removeItem(RESUME_KEY);
+    return null;
+  }
+
+  function saveResumeInfo(code, playerToken, savedHostToken) {
+    if (!code || !playerToken) return;
+    sessionStorage.setItem(
+      RESUME_KEY,
+      JSON.stringify({
+        code,
+        token: playerToken,
+        hostToken: savedHostToken || "",
+      })
+    );
+  }
+
+  function clearResumeInfo() {
+    sessionStorage.removeItem(RESUME_KEY);
+  }
 
   const UNIQUE_META = {
     steal: { label: "Steal", palette: "steal", flag: "steals", can: "steal" },
@@ -25,6 +55,8 @@
     vampire: { label: "Vampire", palette: "poison", flag: "vampire", can: "vampire" },
     cure: { label: "Cure", palette: "selected", flag: "cure", can: "cure", zeroBudget: true },
     gamble: { label: "Gamble", palette: "selected", flag: "gamble", can: "gamble", zeroBudget: true },
+    lullaby: { label: "Lullaby", palette: "selected", flag: "lullaby", can: "lullaby", zeroBudget: true },
+    smoke: { label: "Smoke", palette: "selected", flag: "smoke", can: "smoke", zeroBudget: true },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -71,6 +103,8 @@
     if (
       player.alive &&
       (player.frozen_turns > 0 ||
+        player.stunned_turns > 0 ||
+      player.smoked_turns > 0 ||
         player.shield ||
         player.poisoned ||
         player.reaper_marked ||
@@ -225,37 +259,78 @@
   }
 
   function connect() {
+    if (
+      ws &&
+      (ws.readyState === WebSocket.OPEN ||
+        ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     $("connection").textContent = "Connecting…";
-    ws = new WebSocket(wsUrl);
-    ws.onopen = () => {
+    const socket = new WebSocket(wsUrl);
+    ws = socket;
+    socket.onopen = () => {
+      reconnectDelay = 1000;
       $("connection").textContent = "Ready";
-      if (requestedJoinCode) {
-        send({
+      const saved = readResumeInfo();
+      if (saved && (!requestedJoinCode || saved.code === requestedJoinCode)) {
+        token = saved.token;
+        hostToken = saved.hostToken || null;
+        socket.send(JSON.stringify({
+          action: "resume",
+          code: saved.code,
+          token: saved.token,
+        }));
+      } else if (requestedJoinCode) {
+        socket.send(JSON.stringify({
           action: "join",
           name: requestedPlayerName || "Player",
           code: requestedJoinCode,
-        });
+        }));
       }
     };
-    ws.onclose = () => {
-      $("connection").textContent = "Disconnected — refresh to retry";
+    socket.onclose = () => {
+      if (ws === socket) ws = null;
+      $("connection").textContent = "Disconnected — reconnecting…";
+      if (reconnectTimer === null) {
+        const delay = reconnectDelay + Math.random() * 250;
+        reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delay);
+      }
     };
-    ws.onerror = () => toast("WebSocket error");
-    ws.onmessage = (ev) => {
+    socket.onerror = () => toast("WebSocket error");
+    socket.onmessage = (ev) => {
       const msg = JSON.parse(ev.data);
       if (msg.type === "error") {
+        if (msg.action === "resume_rejected") {
+          clearResumeInfo();
+          token = null;
+          hostToken = null;
+          state = null;
+          show("home");
+        }
         toast(msg.message || "Error");
         return;
       }
       if (msg.type === "joined") {
         token = msg.token;
-        if (msg.host_token) hostToken = msg.host_token;
+        hostToken = msg.host_token || null;
+        saveResumeInfo(msg.code, token, hostToken);
         state = msg.state;
+        if (state.phase === "game_over") clearResumeInfo();
         render();
         return;
       }
       if (msg.type === "state") {
         state = msg.state;
+        if (state.phase === "game_over") clearResumeInfo();
         render();
       }
     };
@@ -476,6 +551,8 @@
         canvas.width = w;
         canvas.height = h;
         canvas.title = [
+          p.stunned_turns > 0 ? `Stunned (${p.stunned_turns} turns)` : "",
+          p.smoked_turns > 0 ? `Smoked (${p.smoked_turns} turns)` : "",
           p.frozen_turns > 0 ? `Frozen (${p.frozen_turns} turns)` : "",
           p.shield ? "Shield" : "",
           p.poisoned ? "Poisoned" : "",

@@ -525,7 +525,9 @@
       card.exordia ||
       card.lava ||
       card.reaper ||
-      card.cure
+      card.cure ||
+      card.lullaby ||
+      card.smoke
     ) return art.selected;
     if (card.vampire) return art.poison;
     if (card.gamble) return art.selected;
@@ -545,6 +547,8 @@
     if (card.reaper) return ["REAPER", "15 turns above HP"];
     if (card.cure) return ["CURE", "clear poison / marks"];
     if (card.gamble) return ["GAMBLE", "10% 200/100 · 90% 2/1"];
+    if (card.lullaby) return ["LULLABY", "25% 1T · 25% 2T · 50% miss"];
+    if (card.smoke) return ["SMOKE", "100% mark · 50% miss · 2T / 3T CD"];
     const dmg = card.display_damage ?? card.damage;
     const heal = card.display_heal ?? card.heal;
     let detail = "";
@@ -647,7 +651,13 @@
     ctx.font = `bold ${mcFontSize(Math.max(12, Math.floor(h / 4)))}px ${family}`;
     ctx.fillText(player.alive ? `${player.hp}/${player.max_hp} HP` : "OUT", cx, Math.floor(h * 0.58));
     ctx.font = `bold ${mcFontSize(Math.max(8, Math.floor(h / 8)))}px ${family}`;
-    if (player.alive && player.frozen_turns > 0) {
+    if (player.alive && player.stunned_turns > 0) {
+      ctx.fillStyle = accent;
+      ctx.fillText(`STUN ${player.stunned_turns}`, cx, Math.floor(h * 0.88));
+    } else if (player.alive && player.smoked_turns > 0) {
+      ctx.fillStyle = "#c5d0dc";
+      ctx.fillText(`SMOKED ${player.smoked_turns}`, cx, Math.floor(h * 0.88));
+    } else if (player.alive && player.frozen_turns > 0) {
       ctx.fillStyle = accent;
       ctx.fillText(`FROZEN ${player.frozen_turns}`, cx, Math.floor(h * 0.88));
     } else if (player.alive && player.shield) {

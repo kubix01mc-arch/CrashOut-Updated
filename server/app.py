@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 from pathlib import Path
 from typing import Any
@@ -33,14 +34,19 @@ from crash_out_themes import (
     theme_to_dict,
 )
 from server.session import MatchSession
+from server.storage import (
+    create_room,
+    load_room,
+    room_lock,
+    room_version,
+    save_room,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 WEB = ROOT / "web"
 
 app = FastAPI(title="Crash Out Browser")
-rooms: dict[str, MatchSession] = {}
-# room_code -> set of websockets
-subscribers: dict[str, set[WebSocket]] = {}
+ROOM_POLL_INTERVAL_SECONDS = 1.0
 
 
 @app.on_event("startup")
@@ -123,31 +129,17 @@ if WEB.exists():
     app.mount("/static", StaticFiles(directory=str(WEB)), name="static")
 
 
-async def _broadcast(code: str) -> None:
-    room = rooms.get(code)
-    if room is None:
-        return
-    dead: list[WebSocket] = []
-    for ws in list(subscribers.get(code, set())):
-        token = getattr(ws, "player_token", None)
-        try:
-            await ws.send_json({"type": "state", "state": room.view_for(token)})
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        subscribers.get(code, set()).discard(ws)
-
-
 async def _run_bot_turns(code: str) -> None:
-    room = rooms.get(code)
-    if room is None:
-        return
     safety = 0
-    while room.bot_should_act() and safety < 24:
-        safety += 1
+    while safety < 24:
         await asyncio.sleep(0.65)
-        room.run_one_bot_turn()
-        await _broadcast(code)
+        async with room_lock(code):
+            room = await load_room(code)
+            if room is None or not room.bot_should_act():
+                return
+            room.run_one_bot_turn()
+            await save_room(room)
+        safety += 1
 
 
 @app.websocket("/ws")
@@ -155,86 +147,137 @@ async def ws_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
     room_code: str | None = None
     token: str | None = None
-    try:
-        while True:
-            msg = await websocket.receive_json()
-            action = str(msg.get("action") or "")
-            try:
-                if action == "create":
-                    room = MatchSession()
-                    while room.code in rooms:
-                        room = MatchSession()
-                    player_count = int(msg.get("player_count") or 2)
-                    vs_bot = bool(msg.get("vs_bot")) or player_count == 1
-                    if vs_bot:
-                        player_count = 1
-                    starting_hp = int(msg.get("starting_hp") or DEFAULT_STARTING_HP)
-                    starting_hp = max(HP_MIN, min(HP_MAX, starting_hp))
-                    power_points = int(msg.get("power_points") or DEFAULT_POWER_POINTS)
-                    deck_size = clamp_deck_size(int(msg.get("deck_size") or DECK_SIZE))
-                    if player_count < 1:
-                        player_count = 1
-                    if player_count > PLAYER_COUNT_MAX:
-                        player_count = PLAYER_COUNT_MAX
-                    room.settings = MatchSettings(
+    last_version = 0
+    ready = asyncio.Event()
+    send_lock = asyncio.Lock()
+
+    async def send(payload: dict[str, Any]) -> None:
+        async with send_lock:
+            await websocket.send_json(payload)
+
+    async def process_message(msg: dict[str, Any]) -> None:
+        nonlocal room_code, token, last_version
+        action = str(msg.get("action") or "")
+        try:
+            if action == "create":
+                player_count = int(msg.get("player_count") or 2)
+                if bool(msg.get("vs_bot")) or player_count == 1:
+                    player_count = 1
+                player_count = max(1, min(PLAYER_COUNT_MAX, player_count))
+                starting_hp = int(msg.get("starting_hp") or DEFAULT_STARTING_HP)
+                starting_hp = max(HP_MIN, min(HP_MAX, starting_hp))
+                power_points = int(msg.get("power_points") or DEFAULT_POWER_POINTS)
+                deck_size = clamp_deck_size(int(msg.get("deck_size") or DECK_SIZE))
+
+                room = None
+                seat = None
+                for _ in range(20):
+                    candidate = MatchSession()
+                    candidate.settings = MatchSettings(
                         player_count,
                         starting_hp,
                         power_points,
                         deck_size,
                     )
-                    rooms[room.code] = room
-                    room_code = room.code
-                    subscribers.setdefault(room.code, set()).add(websocket)
-                    name = str(msg.get("name") or "Host")
-                    seat = room.join(name, preferred_seat=0)
-                    token = seat.token
-                    room.host_token = token
-                    websocket.player_token = token  # type: ignore[attr-defined]
-                    # Vs bot: skip waiting — go straight into Card Lab like window mode.
-                    if room.vs_bot:
-                        room.start_craft(room.host_token)
-                    await websocket.send_json(
-                        {
-                            "type": "joined",
-                            "token": token,
-                            "host_token": room.host_token,
-                            "seat": seat.seat,
-                            "code": room.code,
-                            "state": room.view_for(token),
-                        }
+                    candidate_seat = candidate.join(
+                        str(msg.get("name") or "Host"),
+                        preferred_seat=0,
                     )
-                    await _broadcast(room.code)
-                    continue
+                    candidate.host_token = candidate_seat.token
+                    if candidate.vs_bot:
+                        candidate.start_craft(candidate.host_token)
+                    if await create_room(candidate):
+                        room = candidate
+                        seat = candidate_seat
+                        break
+                if room is None or seat is None:
+                    raise RuntimeError("Could not create a unique room. Try again.")
 
-                if action == "join":
-                    code = str(msg.get("code") or "").strip().upper()
-                    room = rooms.get(code)
+                room_code = room.code
+                token = seat.token
+                last_version = await room_version(room_code)
+                await send(
+                    {
+                        "type": "joined",
+                        "token": token,
+                        "host_token": room.host_token,
+                        "seat": seat.seat,
+                        "code": room.code,
+                        "state": room.view_for(token),
+                    }
+                )
+                ready.set()
+                return
+
+            if action == "join":
+                code = str(msg.get("code") or "").strip()
+                if re.fullmatch(r"\d{6}", code) is None:
+                    raise ValueError("Enter the six-digit room code.")
+                async with room_lock(code):
+                    room = await load_room(code)
                     if room is None:
                         raise ValueError("Room not found. Check the code.")
                     if room.vs_bot:
                         raise RuntimeError("That room is vs bot — create your own.")
-                    room_code = code
-                    subscribers.setdefault(code, set()).add(websocket)
                     seat = room.join(str(msg.get("name") or "Player"))
-                    token = seat.token
-                    websocket.player_token = token  # type: ignore[attr-defined]
-                    await websocket.send_json(
-                        {
-                            "type": "joined",
-                            "token": token,
-                            "host_token": None,
-                            "seat": seat.seat,
-                            "code": room.code,
-                            "state": room.view_for(token),
-                        }
-                    )
-                    await _broadcast(code)
-                    continue
+                    await save_room(room)
+                    state = room.view_for(seat.token)
+                    last_version = await room_version(code)
 
-                if room_code is None or room_code not in rooms:
-                    raise RuntimeError("Join or create a room first.")
-                room = rooms[room_code]
-                token = token or getattr(websocket, "player_token", None)
+                room_code = code
+                token = seat.token
+                await send(
+                    {
+                        "type": "joined",
+                        "token": token,
+                        "host_token": None,
+                        "seat": seat.seat,
+                        "code": code,
+                        "state": state,
+                    }
+                )
+                ready.set()
+                return
+
+            if action == "resume":
+                code = str(msg.get("code") or "").strip()
+                resume_token = str(msg.get("token") or "")
+                if re.fullmatch(r"\d{6}", code) is None or not resume_token:
+                    raise ValueError("Saved room information is invalid.")
+                room = await load_room(code)
+                if room is None:
+                    raise ValueError("That room has expired or no longer exists.")
+                seat = room.seat_by_token(resume_token)
+                if seat is None:
+                    raise PermissionError("That saved player seat is no longer valid.")
+
+                room_code = code
+                token = resume_token
+                last_version = await room_version(code)
+                await send(
+                    {
+                        "type": "joined",
+                        "token": token,
+                        "host_token": room.host_token if token == room.host_token else None,
+                        "seat": seat.seat,
+                        "code": code,
+                        "state": room.view_for(token),
+                    }
+                )
+                ready.set()
+                return
+
+            if action == "ping":
+                await send({"type": "pong"})
+                return
+
+            if room_code is None or token is None:
+                raise RuntimeError("Join or create a room first.")
+
+            async with room_lock(room_code):
+                room = await load_room(room_code)
+                if room is None:
+                    raise ValueError("That room has expired or no longer exists.")
 
                 if action == "set_settings":
                     room.set_settings(
@@ -248,7 +291,7 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                     room.start_craft(str(msg.get("host_token") or ""))
                 elif action == "craft":
                     room.craft_next(
-                        str(token),
+                        token,
                         damage=int(msg.get("damage") or 0),
                         steals=bool(msg.get("steals")),
                         heavy_hit=bool(msg.get("heavy_hit")),
@@ -261,28 +304,85 @@ async def ws_endpoint(websocket: WebSocket) -> None:
                         cure=bool(msg.get("cure")),
                         freeze=bool(msg.get("freeze")),
                         gamble=bool(msg.get("gamble")),
+                        lullaby=bool(msg.get("lullaby")),
+                        smoke=bool(msg.get("smoke")),
                     )
                 elif action == "finish_craft":
-                    room.finish_craft(str(token))
+                    room.finish_craft(token)
                 elif action == "play_card":
-                    room.play_card(str(token), int(msg["card_id"]))
+                    room.play_card(token, int(msg["card_id"]))
                 elif action == "choose_target":
-                    room.choose_target(str(token), int(msg["target"]))
+                    room.choose_target(token, int(msg["target"]))
                 elif action == "cancel_pending":
-                    room.cancel_pending(str(token))
-                elif action == "ping":
-                    await websocket.send_json({"type": "pong"})
-                    continue
+                    room.cancel_pending(token)
                 else:
                     raise ValueError(f"Unknown action: {action}")
+                await save_room(room)
 
-                await _broadcast(room_code)
-                if action in ("finish_craft", "choose_target"):
-                    await _run_bot_turns(room_code)
-            except Exception as exc:
-                await websocket.send_json({"type": "error", "message": str(exc)})
-    except WebSocketDisconnect:
-        pass
+            if action in ("finish_craft", "choose_target"):
+                await _run_bot_turns(room_code)
+        except Exception as exc:
+            error_action = (
+                "resume_rejected"
+                if action == "resume" and isinstance(exc, (ValueError, PermissionError))
+                else action
+            )
+            await send(
+                {
+                    "type": "error",
+                    "action": error_action,
+                    "message": str(exc),
+                }
+            )
+
+    async def receive_messages() -> None:
+        while True:
+            message = await websocket.receive_json()
+            if not isinstance(message, dict):
+                await send({"type": "error", "message": "Invalid message."})
+                continue
+            await process_message(message)
+
+    async def watch_room() -> None:
+        nonlocal last_version
+        while True:
+            await asyncio.sleep(ROOM_POLL_INTERVAL_SECONDS)
+            if not ready.is_set() or room_code is None or token is None:
+                continue
+            version = await room_version(room_code)
+            if version == last_version:
+                continue
+            room = await load_room(room_code)
+            if room is None:
+                await send(
+                    {
+                        "type": "error",
+                        "action": "resume_rejected",
+                        "message": "That room has expired or no longer exists.",
+                    }
+                )
+                await websocket.close(code=4004)
+                return
+            await send({"type": "state", "state": room.view_for(token)})
+            last_version = version
+
+    receiver = asyncio.create_task(receive_messages())
+    watcher = asyncio.create_task(watch_room())
+    try:
+        done, pending = await asyncio.wait(
+            (receiver, watcher),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in done:
+            try:
+                task.result()
+            except WebSocketDisconnect:
+                pass
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
     finally:
-        if room_code and room_code in subscribers:
-            subscribers[room_code].discard(websocket)
+        for task in (receiver, watcher):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(receiver, watcher, return_exceptions=True)

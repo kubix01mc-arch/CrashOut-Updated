@@ -5,13 +5,20 @@ that supports online multiplayer. The terminal-only game is not included.
 
 ## Play on your computer
 
-Use Python 3.10 or newer. For the graphical desktop game, install its
-dependencies and launch the window:
+Use Python 3.10 or newer. From the downloaded project folder, install all
+runtime dependencies and launch the graphical desktop game:
 
 ```powershell
-python -m pip install -r requirements-windowed-online.txt
+python -m pip install -r requirements.txt
 python play.py
 ```
+
+The desktop game includes a local **Teams** mode. Enter any player count of 2
+or more, then each player enters a team name and their player name after
+crafting a deck. Players using the same team name join together. Healing cards
+can heal teammates without applying their damage or marks to them.
+In Card Lab, Player 1 can choose **Random All** to generate a random deck for
+every player before names are collected.
 
 To start the browser game on your computer or local Wi-Fi:
 
@@ -25,14 +32,14 @@ the host computer's LAN URL. Keep the server running while playing.
 
 ## Play online across networks
 
-Deploy the included `render.yaml` blueprint from this GitHub repository on
-[Render](https://render.com/). See [BROWSER.md](BROWSER.md) for the full setup
-and connection steps. After deployment, open the Render service URL in a
-browser. Players can host or join a match using the six-digit room code.
+Deploy this project to [Vercel](https://vercel.com/) and connect a Redis
+database from the Vercel Marketplace. See [BROWSER.md](BROWSER.md) for the
+step-by-step setup. After deployment, share the Vercel website URL; friends
+can open it from anywhere and join with the six-digit room code.
 
-The server keeps active rooms in memory, so use a single service instance.
-Restarting or redeploying the service ends active matches. Free services may
-sleep while idle and need time to wake before a new room can be created.
+Vercel closes WebSocket connections after a time limit, so the browser
+automatically reconnects and resumes its seat. Rooms expire after six hours
+without activity.
 
 ## Credits
 

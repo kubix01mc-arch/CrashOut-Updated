@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import secrets
 import string
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any
 
 from CrashOut_Resources import (
@@ -23,7 +24,11 @@ from CrashOut_Resources import (
     PP_MAX,
     PP_MIN,
     ActiveBorrow,
+    ActivePoison,
+    ActiveReaper,
+    ActiveVampireMark,
     Card,
+    FreezeSource,
     MatchSettings,
     Player,
     allows_duplicate_archetypes,
@@ -44,8 +49,7 @@ from CrashOut_Resources import (
     make_solo_players,
     mark_card_played,
     next_alive_index,
-    resolve_card,
-    resolve_steal,
+    resolve_play,
     return_expired_borrows,
     stat_budget,
     tick_poisons_on_turn_start,
@@ -114,6 +118,16 @@ class MatchSession:
     @property
     def vs_bot(self) -> bool:
         return self.settings.player_count == 1
+
+    def to_json(self) -> str:
+        return json.dumps(_encode_state(self), separators=(",", ":"))
+
+    @classmethod
+    def from_json(cls, payload: str) -> MatchSession:
+        session = _decode_state(json.loads(payload))
+        if not isinstance(session, cls):
+            raise ValueError("Stored room data is not a match session.")
+        return session
 
     def seat_by_token(self, token: str) -> Seat | None:
         for seat in self.seats.values():
@@ -206,6 +220,8 @@ class MatchSession:
         cure: bool = False,
         freeze: bool = False,
         gamble: bool = False,
+        lullaby: bool = False,
+        smoke: bool = False,
     ) -> Card:
         if self.phase != "craft":
             raise RuntimeError("Not in craft phase.")
@@ -235,6 +251,8 @@ class MatchSession:
             cure=cure,
             freeze=freeze,
             gamble=gamble,
+            lullaby=lullaby,
+            smoke=smoke,
             deck_size=self.settings.deck_size,
         )
         seat.deck.append(card)
@@ -324,6 +342,32 @@ class MatchSession:
                     return
                 self.active = nxt
                 continue
+            if player.stun_turns > 0:
+                player.stun_turns -= 1
+                self.log.append(f"{player.name} is stunned and loses their turn.")
+                if player.stun_turns > 0:
+                    self.log.append(
+                        f"({player.stun_turns} stun turn(s) remain.)"
+                    )
+                self.borrows, return_logs = return_expired_borrows(
+                    self.players, self.active, self.borrows
+                )
+                self.log.extend(return_logs)
+                self.log.extend(tick_turn_cooldowns(self.players, self.active))
+                winner = check_winner(self.players)
+                if winner is not None:
+                    self.phase = "game_over"
+                    self.winner_name = winner.name
+                    self.log.append(f"{winner.name} wins!")
+                    return
+                nxt = next_alive_index(self.players, self.active)
+                if nxt is None:
+                    self.phase = "game_over"
+                    self.log.append("No living players left.")
+                    return
+                self.active = nxt
+                self.log.append(f"Turn — {self.players[self.active].name}")
+                continue
             return
 
     def play_card(self, token: str, card_id: int) -> None:
@@ -360,6 +404,8 @@ class MatchSession:
             or card.vampire
             or card.freeze
             or card.gamble
+            or card.lullaby
+            or card.smoke
         ):
             return [self.active]
         opponents = [
@@ -398,14 +444,11 @@ class MatchSession:
         player = self.players[self.active]
         target = self.players[target_idx]
         self.log.append(f"{player.name} plays {card.name} → {target.name}")
-        logs = resolve_card(
-            card, self.players, self.active, target_idx, self.borrows
+        self.log.extend(
+            resolve_play(
+                card, self.players, self.active, target_idx, self.borrows
+            )
         )
-        self.log.extend(logs)
-        steal_logs = resolve_steal(
-            card, self.players, self.active, target_idx, self.borrows
-        )
-        self.log.extend(steal_logs)
         mark_card_played(player, card)
 
         winner = check_winner(self.players)
@@ -547,6 +590,8 @@ class MatchSession:
                         "reaper_marked": bool(p.reaper_marks),
                         "vampire_marked": bool(p.vampire_marks),
                         "frozen_turns": p.freeze_skip_turns,
+                        "stunned_turns": p.stun_turns,
+                        "smoked_turns": p.smoke_turns,
                         "hand_count": len(p.hand),
                         "is_active": i == self.active,
                         "is_bot": p.is_bot,
@@ -601,7 +646,76 @@ class MatchSession:
                 "can_vampire": can_add_unique and can_add_vampire_card(seat.deck),
                 "can_cure": can_add_unique and not any(c.cure for c in seat.deck),
                 "can_gamble": can_add_unique and not any(c.gamble for c in seat.deck),
+                "can_lullaby": can_add_unique
+                and not any(c.lullaby for c in seat.deck),
+                "can_smoke": can_add_unique and not any(c.smoke for c in seat.deck),
                 "budget_steal": stat_budget(pp, True),
                 "budget_shield": stat_budget(pp, shields=True),
             }
         return payload
+
+
+_STATE_TYPES = {
+    item.__name__: item
+    for item in (
+        ActiveBorrow,
+        ActivePoison,
+        ActiveReaper,
+        ActiveVampireMark,
+        Card,
+        FreezeSource,
+        MatchSettings,
+        Player,
+        Seat,
+        MatchSession,
+    )
+}
+
+
+def _encode_state(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {
+            "$type": type(value).__name__,
+            "fields": {
+                item.name: _encode_state(getattr(value, item.name))
+                for item in fields(value)
+            },
+        }
+    if isinstance(value, dict):
+        return {
+            "$dict": [
+                [_encode_state(key), _encode_state(item)]
+                for key, item in value.items()
+            ]
+        }
+    if isinstance(value, set):
+        return {"$set": [_encode_state(item) for item in value]}
+    if isinstance(value, (list, tuple)):
+        return [_encode_state(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    raise TypeError(f"Unsupported match-state value: {type(value).__name__}")
+
+
+def _decode_state(value: Any) -> Any:
+    if isinstance(value, list):
+        return [_decode_state(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    if "$set" in value:
+        return {_decode_state(item) for item in value["$set"]}
+    if "$dict" in value:
+        return {
+            _decode_state(key): _decode_state(item)
+            for key, item in value["$dict"]
+        }
+    if "$type" in value:
+        state_type = _STATE_TYPES.get(value["$type"])
+        if state_type is None:
+            raise ValueError("Stored room data contains an unknown game type.")
+        values = {
+            name: _decode_state(item)
+            for name, item in value["fields"].items()
+        }
+        return state_type(**values)
+    raise ValueError("Stored room data has an invalid shape.")

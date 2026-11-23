@@ -1,0 +1,2 @@
+-r requirements-browser.txt
+pywebview>=5.4; sys_platform != "darwin"

@@ -8,7 +8,7 @@ import json
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 DEFAULT_STARTING_HP = 500
 DEFAULT_POWER_POINTS = 100
@@ -26,6 +26,12 @@ STEAL_PP_COST = 25
 HEAVY_HIT_MULTIPLIER = 1.5
 COOLDOWN_CLEAR_TURNS = 2
 HEAVY_HIT_COOLDOWN_TURNS = 2
+LULLABY_ONE_TURN_CHANCE = 0.25
+LULLABY_TWO_TURN_CHANCE = 0.25
+SMOKE_APPLY_CHANCE = 1.0
+SMOKE_MISS_CHANCE = 0.50
+SMOKE_MARK_DURATION_TURNS = 2
+SMOKE_COOLDOWN_TURNS = 3
 # Damage% buckets for card names: every 10% PP (0%, 10%, …, 100%).
 ARCHETYPE_BUCKETS = 10
 BORROW_TURNS = 2  # return after thief ends this many turns (steal turn + 1 more)
@@ -71,6 +77,8 @@ UNIQUE_CARD_FIELDS = (
     "cure",
     "freeze",
     "gamble",
+    "lullaby",
+    "smoke",
 )
 
 
@@ -111,6 +119,8 @@ class Card:
     cure: bool = False
     freeze: bool = False
     gamble: bool = False
+    lullaby: bool = False
+    smoke: bool = False
     pierces_shield: bool = False
     no_cooldown: bool = False
     roulette: bool = False
@@ -129,11 +139,7 @@ class Card:
         if self.steals:
             return base + " / steal 1 opponent card for 1 turn"
         if self.heavy_hit:
-            return (
-                base
-                + f" / {HEAVY_HIT_COOLDOWN_TURNS}-turn cooldown"
-                + f" / clears target cooldowns for {COOLDOWN_CLEAR_TURNS} turns"
-            )
+            return base + f" / {HEAVY_HIT_COOLDOWN_TURNS}-turn cooldown"
         if self.shields:
             return (
                 "Shield — block the next damage against you. "
@@ -146,11 +152,15 @@ class Card:
                 + f" / Poison ({tick} dmg/turn for {POISON_DURATION_TURNS} turns)"
             )
         if self.lava:
-            return "Floor is Lava — marks half of the targets cards, if you use a lava marked card, it deals 25% of your health back to you."
+            return (
+                "Floor is Lava — marks half of the target's cards; using a marked "
+                "card deals 25% of your current health back to you. Clears target "
+                f"cooldowns for {COOLDOWN_CLEAR_TURNS} turns."
+            )
         if self.reaper:
             return f"Reaper — if you stay above the target's HP for {REAPER_DURATION_TURNS} consecutive turns, execute them at the end of the final turn."
         if self.cure:
-            return "Cure — clears your poison, lava marks, Reaper effects, and Vampire marks from yourself."
+            return "Cure — clears your poison, lava marks, and Vampire marks from yourself."
         if self.freeze:
             return (
                 f"Freeze — the target is frozen for {FREEZE_DURATION_TURNS} turns "
@@ -158,6 +168,18 @@ class Card:
                 "are halved while frozen. Freeze does not stack and cannot be used "
                 "while you have a lava-marked card. Target lava marks also cancel "
                 "Freeze and are cleared."
+            )
+        if self.lullaby:
+            return (
+                "Lullaby — 25% chance to stun the target for 1 turn, 25% chance "
+                "for 2 turns, and 50% chance to do nothing."
+            )
+        if self.smoke:
+            return (
+                f"Smoke — {int(SMOKE_APPLY_CHANCE * 100)}% chance to mark the "
+                f"target for {SMOKE_MARK_DURATION_TURNS} turns. Marked players "
+                f"have a {int(SMOKE_MISS_CHANCE * 100)}% chance to miss attacks. "
+                f"{SMOKE_COOLDOWN_TURNS}-turn cooldown."
             )
         if self.gamble:
             return (
@@ -203,6 +225,10 @@ class Card:
                 extra_note = " + Freeze"
             elif self.gamble:
                 extra_note = " + Gamble"
+            elif self.lullaby:
+                extra_note = " + Lullaby"
+            elif self.smoke:
+                extra_note = " + Smoke"
             elif self.roulette:
                 extra_note = " + Roulette"
             if not extra:
@@ -225,7 +251,7 @@ class Card:
         if self.heal_any:
             return f"HEAL\n{self.heal}", "any target"
         if self.lava:
-            return "LAVA", "mark half / 25% HP"
+            return "LAVA", f"mark half / 25% HP / clear cooldowns {COOLDOWN_CLEAR_TURNS}t"
         if self.reaper:
             return "REAPER", f"{REAPER_DURATION_TURNS} turns above HP"
         if self.cure:
@@ -234,6 +260,14 @@ class Card:
             return "SHIELD", "block next hit"
         if self.freeze:
             return "FREEZE", f"{FREEZE_DURATION_TURNS} turns; half damage"
+        if self.lullaby:
+            return "LULLABY", "25% 1 turn / 25% 2 / 50% miss"
+        if self.smoke:
+            return (
+                "SMOKE",
+                f"100% mark / 50% miss for {SMOKE_MARK_DURATION_TURNS}t / "
+                f"{SMOKE_COOLDOWN_TURNS}t cooldown",
+            )
         if self.gamble:
             return "GAMBLE", "10% 200/100 · 90% 2/1"
         if self.roulette:
@@ -249,7 +283,7 @@ class Card:
             steal_line = "steal 1 card"
             extra = f"{extra} / {steal_line}" if extra else steal_line
         elif self.heavy_hit:
-            heavy_line = f"{HEAVY_HIT_COOLDOWN_TURNS}t cd / clear cd {COOLDOWN_CLEAR_TURNS}t"
+            heavy_line = f"{HEAVY_HIT_COOLDOWN_TURNS}t cooldown"
             extra = f"{extra} / {heavy_line}" if extra else heavy_line
         elif self.shields:
             shield_line = "block next hit"
@@ -279,6 +313,7 @@ class ActiveBorrow:
 class ActivePoison:
     damage_per_tick: int
     turns_left: int
+    source_idx: int | None = None
 
 
 @dataclass
@@ -294,6 +329,8 @@ class Player:
     reaper_marks: list[ActiveReaper] = field(default_factory=list)
     vampire_marks: list[ActiveVampireMark] = field(default_factory=list)
     freeze_skip_turns: int = 0
+    stun_turns: int = 0
+    smoke_turns: int = 0
     freeze_sources: list[FreezeSource] = field(default_factory=list)
     freeze_card_cooling_ids: set[int] = field(default_factory=set)
     freeze_cooldown_turns: dict[int, int] = field(default_factory=dict)
@@ -316,7 +353,11 @@ class Player:
 
 
 def cooldown_turns_for(card: Card) -> int:
-    return HEAVY_HIT_COOLDOWN_TURNS if card.heavy_hit else 1
+    if card.heavy_hit:
+        return HEAVY_HIT_COOLDOWN_TURNS
+    if card.smoke:
+        return SMOKE_COOLDOWN_TURNS
+    return 1
 
 
 def mark_card_played(player: Player, card: Card) -> None:
@@ -382,6 +423,8 @@ def unique_card_count(cards: list[Card]) -> dict[str, int]:
         "cure": "Cure",
         "freeze": "Freeze",
         "gamble": "Gamble",
+        "lullaby": "Lullaby",
+        "smoke": "Smoke",
     }.items():
         counts[label] = sum(getattr(card, field) for card in cards)
     return counts
@@ -471,6 +514,10 @@ def card_archetype(card: Card) -> str:
         return "Freeze"
     if card.gamble:
         return "Gamble"
+    if card.lullaby:
+        return "Lullaby"
+    if card.smoke:
+        return "Smoke"
     if card.roulette:
         return "Roulette"
     return name_for_split(card.damage, card.heal, card.damage + card.heal)
@@ -585,9 +632,12 @@ def effective_card_stats(card: Card) -> tuple[int, int]:
     return card.damage, card.heal
 
 
-def tick_reaper_marks(players: list[Player]) -> list[str]:
+def tick_reaper_marks(
+    players: list[Player],
+    on_damage: Callable[[int, int, int], None] | None = None,
+) -> list[str]:
     logs: list[str] = []
-    for player in players:
+    for target_idx, player in enumerate(players):
         remaining: list[ActiveReaper] = []
         for mark in player.reaper_marks:
             source = players[mark.source_idx] if 0 <= mark.source_idx < len(players) else None
@@ -598,7 +648,10 @@ def tick_reaper_marks(players: list[Player]) -> list[str]:
                 continue
             if mark.turns_left <= 1:
                 logs.append(f"{source.name}'s Reaper executes {player.name}.")
+                hp_before = player.hp
                 player.hp = 0
+                if on_damage is not None and hp_before > 0:
+                    on_damage(mark.source_idx, target_idx, hp_before)
                 continue
             mark.turns_left -= 1
             remaining.append(mark)
@@ -657,6 +710,8 @@ def craft_card(
     cure: bool = False,
     freeze: bool = False,
     gamble: bool = False,
+    lullaby: bool = False,
+    smoke: bool = False,
     deck_size: int = DECK_SIZE,
 ) -> Card:
     """
@@ -679,13 +734,15 @@ def craft_card(
             cure,
             freeze,
             gamble,
+            lullaby,
+            smoke,
         )
         if flag
     )
     if uniques > 1:
         raise ValueError(
             "A card can only have one special effect: Steal, Heavy Hit, Shield, Poison, "
-            "Floor is Lava, Reaper, Vampire, Cure, Freeze, or Gamble."
+            "Floor is Lava, Reaper, Vampire, Cure, Freeze, Gamble, Lullaby, or Smoke."
         )
     if steals and not can_craft_steal(power_points):
         raise ValueError(f"Steal costs {STEAL_PP_COST} PP — not enough budget.")
@@ -711,6 +768,10 @@ def craft_card(
         raise ValueError("Your deck already has a Freeze card. Only one per deck.")
     if gamble and any(c.gamble for c in existing):
         raise ValueError("Your deck already has a Gamble card. Only one per deck.")
+    if lullaby and any(c.lullaby for c in existing):
+        raise ValueError("Your deck already has a Lullaby card. Only one per deck.")
+    if smoke and any(c.smoke for c in existing):
+        raise ValueError("Your deck already has a Smoke card. Only one per deck.")
     if deck_size == DECK_SIZE and any(
         (
             steals,
@@ -723,6 +784,8 @@ def craft_card(
             cure,
             freeze,
             gamble,
+            lullaby,
+            smoke,
         )
     ) and unique_card_total(existing) >= MAX_UNIQUE_CARDS_IN_DECK:
         raise ValueError(
@@ -730,7 +793,7 @@ def craft_card(
             f"{MAX_UNIQUE_CARDS_IN_DECK} unique cards."
         )
 
-    if shields or lava or reaper or cure or freeze or gamble:
+    if shields or lava or reaper or cure or freeze or gamble or lullaby or smoke:
         damage = 0
         heal = 0
     else:
@@ -758,6 +821,10 @@ def craft_card(
         base = "Freeze"
     elif gamble:
         base = "Gamble"
+    elif lullaby:
+        base = "Lullaby"
+    elif smoke:
+        base = "Smoke"
     else:
         budget = stat_budget(power_points, steals, shields=shields)
         base = name_for_split(damage, heal, budget)
@@ -785,6 +852,8 @@ def craft_card(
         cure=cure,
         freeze=freeze,
         gamble=gamble,
+        lullaby=lullaby,
+        smoke=smoke,
     )
 
 
@@ -823,6 +892,8 @@ def card_to_dict(card: Card) -> dict[str, Any]:
         "cure": bool(card.cure),
         "freeze": bool(card.freeze),
         "gamble": bool(card.gamble),
+        "lullaby": bool(card.lullaby),
+        "smoke": bool(card.smoke),
         "pierces_shield": bool(card.pierces_shield),
         "no_cooldown": bool(card.no_cooldown),
         "roulette": bool(card.roulette),
@@ -853,6 +924,8 @@ def card_from_dict(data: dict[str, Any], card_id: int) -> Card:
         cure=bool(data.get("cure", False)),
         freeze=bool(data.get("freeze", False)),
         gamble=bool(data.get("gamble", False)),
+        lullaby=bool(data.get("lullaby", False)),
+        smoke=bool(data.get("smoke", False)),
         pierces_shield=bool(data.get("pierces_shield", False)),
         no_cooldown=bool(data.get("no_cooldown", False)),
         roulette=bool(data.get("roulette", False)),
@@ -924,7 +997,7 @@ def validate_deck_export(data: dict[str, Any]) -> tuple[list[Card], int, str]:
             raise ValueError(
                 f"Card '{card.name}' can only have one special effect: "
                 "Steal, Heavy Hit, Shield, Poison, Floor is Lava, "
-                "Reaper, Vampire, Cure, Freeze, or Gamble."
+                "Reaper, Vampire, Cure, Freeze, Gamble, Lullaby, or Smoke."
             )
         if card.heal_any:
             if (
@@ -938,6 +1011,8 @@ def validate_deck_export(data: dict[str, Any]) -> tuple[list[Card], int, str]:
                 or card.cure
                 or card.freeze
                 or card.gamble
+                or card.lullaby
+                or card.smoke
                 or card.roulette
             ):
                 raise ValueError(
@@ -950,6 +1025,8 @@ def validate_deck_export(data: dict[str, Any]) -> tuple[list[Card], int, str]:
                 or card.cure
                 or card.freeze
                 or card.gamble
+                or card.lullaby
+                or card.smoke
                 or card.shields
             ):
                 budget = stat_budget(power_points, card.steals, shields=card.shields)
@@ -986,6 +1063,8 @@ def validate_deck_export(data: dict[str, Any]) -> tuple[list[Card], int, str]:
         "cure": "Cure",
         "freeze": "Freeze",
         "gamble": "Gamble",
+        "lullaby": "Lullaby",
+        "smoke": "Smoke",
     }
     for field, label in unique_labels.items():
         if sum(bool(getattr(card, field)) for card in cards) > 1:
@@ -1064,6 +1143,8 @@ def is_protected_card(card: Card) -> bool:
         or card.cure
         or card.freeze
         or card.gamble
+        or card.lullaby
+        or card.smoke
         or card.roulette
     )
 
@@ -1259,6 +1340,9 @@ def resolve_card(
     active: int,
     target_idx: int,
     borrows: list[ActiveBorrow] | None = None,
+    *,
+    cure_target_idx: int | None = None,
+    attack_missed: bool | None = None,
 ) -> list[str]:
     """
     Normal cards:
@@ -1293,19 +1377,27 @@ def resolve_card(
         )
 
     if card.cure:
-        if card.lava_marked:
-            card.lava_marked = False
-            logs.append(f"{card.name} clears its own lava mark.")
-        caster.poisons.clear()
-        for held in caster.hand:
+        cure_target = (
+            players[cure_target_idx] if cure_target_idx is not None else caster
+        )
+        cure_target.poisons.clear()
+        for held in cure_target.hand:
             if held.lava_marked:
                 held.lava_marked = False
-        caster.reaper_marks.clear()
-        caster.vampire_marks.clear()
+        cure_target.vampire_marks.clear()
         logs.append(
-            f"{caster.name}'s Cure removes their poison, lava marks, "
-            "Reaper marks, and Vampire marks."
+            f"{cure_target.name}'s Cure removes their poison, lava marks, "
+            "and Vampire marks."
         )
+        return logs
+
+    if attack_missed is None:
+        attack_missed = smoke_attack_missed(card, players, active, target_idx)
+    if attack_missed:
+        logs.append(f"{caster.name}'s attack misses because of Smoke.")
+        _, heal = effective_card_stats(card)
+        if heal > 0:
+            logs.extend(apply_heal(caster, heal, source_frozen=source_frozen))
         return logs
 
     if card.freeze:
@@ -1336,6 +1428,41 @@ def resolve_card(
         else:
             logs.append(
                 f"{target.name} is frozen for {FREEZE_DURATION_TURNS} turns."
+            )
+        return logs
+
+    if card.lullaby:
+        roll = random.random()
+        if roll < LULLABY_ONE_TURN_CHANCE:
+            duration = 1
+        elif roll < LULLABY_ONE_TURN_CHANCE + LULLABY_TWO_TURN_CHANCE:
+            duration = 2
+        else:
+            duration = 0
+        if duration == 0:
+            logs.append(f"{caster.name}'s Lullaby has no effect.")
+        elif duration <= target.stun_turns:
+            logs.append(
+                f"{target.name} is already stunned for {target.stun_turns} "
+                "turn(s); Lullaby does not stack."
+            )
+        else:
+            target.stun_turns = duration
+            logs.append(f"{target.name} is stunned for {duration} turn(s).")
+        return logs
+
+    if card.smoke:
+        if random.random() >= SMOKE_APPLY_CHANCE:
+            logs.append(f"{caster.name}'s Smoke misses {target.name}.")
+        elif target.smoke_turns > 0:
+            logs.append(
+                f"{target.name} is already marked by Smoke; it does not stack."
+            )
+        else:
+            target.smoke_turns = SMOKE_MARK_DURATION_TURNS
+            logs.append(
+                f"{target.name} is marked by Smoke for "
+                f"{SMOKE_MARK_DURATION_TURNS} turns."
             )
         return logs
 
@@ -1405,6 +1532,7 @@ def resolve_card(
         return logs
 
     if card.lava:
+        logs.extend(apply_lava_cooldown_effect(target))
         marked_cards = []
         if target.hand:
             need = max(1, (len(target.hand) + 1) // 2)
@@ -1440,8 +1568,6 @@ def resolve_card(
         if damage > 0:
             logs.append(f"(Its {damage} damage is ignored on self.)")
         if card.heavy_hit:
-            keep_id = card.id if target_idx == active else None
-            logs.extend(apply_heavy_hit_cooldown_effect(target, keep_card_id=keep_id))
             logs.append(
                 f"{card.name} is on cooldown for {HEAVY_HIT_COOLDOWN_TURNS} turns."
             )
@@ -1468,8 +1594,6 @@ def resolve_card(
     elif damage > 0:
         logs.append("(This card has 0 heal — caster gains nothing.)")
     if card.heavy_hit:
-        keep_id = card.id if target_idx == active else None
-        logs.extend(apply_heavy_hit_cooldown_effect(target, keep_card_id=keep_id))
         logs.append(
             f"{card.name} is on cooldown for {HEAVY_HIT_COOLDOWN_TURNS} turns."
         )
@@ -1479,7 +1603,76 @@ def resolve_card(
         poison_damage = poison_tick_damage(damage)
         if source_frozen:
             poison_damage = (poison_damage + 1) // 2
-        logs.extend(apply_poison(target, poison_damage))
+        logs.extend(apply_poison(target, poison_damage, source_idx=active))
+    return logs
+
+
+def smoke_attack_missed(
+    card: Card,
+    players: list[Player],
+    active: int,
+    target_idx: int,
+) -> bool:
+    """Return whether Smoke causes an opponent-directed attack to miss."""
+    caster = players[active]
+    if target_idx == active or caster.smoke_turns <= 0 or card.heal_any:
+        return False
+    has_target_effect = (
+        card.damage > 0
+        or card.steals
+        or card.poisons
+        or card.exordia
+        or card.lava
+        or card.reaper
+        or card.vampire
+        or card.freeze
+        or card.gamble
+        or card.lullaby
+        or card.smoke
+        or card.roulette
+    )
+    return has_target_effect and random.random() < SMOKE_MISS_CHANCE
+
+
+def resolve_play(
+    card: Card,
+    players: list[Player],
+    active: int,
+    target_idx: int,
+    borrows: list[ActiveBorrow] | None = None,
+) -> list[str]:
+    """Resolve card effects and any steal using a single Smoke accuracy roll."""
+    if borrows is None:
+        borrows = []
+    missed = smoke_attack_missed(card, players, active, target_idx)
+    logs = resolve_card(
+        card,
+        players,
+        active,
+        target_idx,
+        borrows,
+        attack_missed=missed,
+    )
+    if not missed and card.steals:
+        logs.extend(resolve_steal(card, players, active, target_idx, borrows))
+    return logs
+
+
+def resolve_team_heal(card: Card, teammate: Player) -> list[str]:
+    """Apply only a card's healing to a teammate, as if they used it themselves."""
+    _, heal = effective_card_stats(card)
+    if card.heal_any:
+        heal = card.heal
+    if heal <= 0:
+        return [f"{card.name} has no healing to share."]
+    logs = apply_heal(
+        teammate,
+        heal,
+        source_frozen=teammate.freeze_skip_turns > 0,
+    )
+    logs.append(
+        f"{card.name}'s damage and marks are ignored when healing a teammate."
+    )
     return logs
 
 
@@ -1501,11 +1694,16 @@ def apply_poison(
     damage_per_tick: int,
     *,
     turns: int = POISON_DURATION_TURNS,
+    source_idx: int | None = None,
 ) -> list[str]:
     if damage_per_tick <= 0 or turns <= 0:
         return []
     target.poisons.append(
-        ActivePoison(damage_per_tick=damage_per_tick, turns_left=turns)
+        ActivePoison(
+            damage_per_tick=damage_per_tick,
+            turns_left=turns,
+            source_idx=source_idx,
+        )
     )
     try:
         from crash_out_sfx import SFX_POISON, play_sfx
@@ -1522,6 +1720,7 @@ def apply_poison(
 def tick_poisons_on_turn_start(
     player: Player,
     players: list[Player] | None = None,
+    on_damage: Callable[[int, int], None] | None = None,
 ) -> list[str]:
     """Apply poison DoT at the start of this player's turn (bypasses Shield)."""
     if not player.poisons:
@@ -1532,6 +1731,7 @@ def tick_poisons_on_turn_start(
         if effect.turns_left <= 0 or not player.alive:
             continue
         logs.append(f"Poison ticks on {player.name}...")
+        hp_before = player.hp
         logs.extend(
             apply_damage(
                 player,
@@ -1540,6 +1740,13 @@ def tick_poisons_on_turn_start(
                 bypass_shield=True,
             )
         )
+        damage_taken = hp_before - player.hp
+        if (
+            damage_taken > 0
+            and effect.source_idx is not None
+            and on_damage is not None
+        ):
+            on_damage(effect.source_idx, damage_taken)
         effect.turns_left -= 1
         if effect.turns_left > 0 and player.alive:
             remaining.append(effect)
@@ -1550,26 +1757,14 @@ def tick_poisons_on_turn_start(
     return logs
 
 
-def apply_heavy_hit_cooldown_effect(
-    target: Player,
-    *,
-    keep_card_id: int | None = None,
-) -> list[str]:
+def apply_lava_cooldown_effect(target: Player) -> list[str]:
     target.last_card_id = None
     target.cooldown_clear_turns = COOLDOWN_CLEAR_TURNS
     for held in target.hand:
-        if keep_card_id is not None and held.id == keep_card_id:
-            continue
         held.cooldown_remaining = 0
-    try:
-        from crash_out_sfx import SFX_HEAVY_HIT, play_sfx
-
-        play_sfx(SFX_HEAVY_HIT)
-    except Exception:
-        pass
     return [
         f"{target.name}'s cooldowns are cleared for {COOLDOWN_CLEAR_TURNS} turns "
-        "(Heavy Hit)."
+        "(Floor is Lava)."
     ]
 
 
@@ -1581,7 +1776,7 @@ def tick_turn_cooldowns(players: list[Player], ending_idx: int) -> list[str]:
         player.cooldown_clear_turns -= 1
         if player.cooldown_clear_turns <= 0:
             player.cooldown_clear_turns = 0
-            logs.append(f"{player.name}'s Heavy Hit cooldown relief ended.")
+            logs.append(f"{player.name}'s Floor is Lava cooldown relief ended.")
             try:
                 from crash_out_sfx import SFX_RELIEF_END, play_sfx
 
@@ -1607,6 +1802,10 @@ def tick_turn_cooldowns(players: list[Player], ending_idx: int) -> list[str]:
         else:
             player.freeze_cooldown_turns[card_id] = turns_left - 1
     logs.extend(tick_freeze_on_turn_end(players, ending_idx))
+    if player.smoke_turns > 0:
+        player.smoke_turns -= 1
+        if player.smoke_turns == 0:
+            logs.append(f"Smoke clears from {player.name}.")
     return logs
 
 
@@ -1832,6 +2031,14 @@ def bot_choose_play(
         card = max(healers, key=lambda c: c.heal)
         return card, active, f"bot at {bot.hp} HP (<= {half}) — healing"
 
+    lullabies = [c for c in playable if c.lullaby]
+    if lullabies and players[foe].stun_turns == 0:
+        return lullabies[0], foe, "bot tries to stun its opponent with Lullaby"
+
+    smokes = [c for c in playable if c.smoke]
+    if smokes and players[foe].smoke_turns == 0:
+        return smokes[0], foe, "bot tries to reduce its opponent's accuracy with Smoke"
+
     if attackers:
         card = max(attackers, key=lambda c: c.damage)
         reason = (
@@ -1854,6 +2061,10 @@ def describe_target(
     who = players[target_idx].name
     if card.roulette:
         return who + " (Roulette — random living opponent)"
+    if card.lullaby:
+        return who + " (Lullaby — chance to stun)"
+    if card.smoke:
+        return who + " (Smoke — chance to lower accuracy)"
     if card.heal_any:
         if target_idx == active:
             return who + " (heal self)"

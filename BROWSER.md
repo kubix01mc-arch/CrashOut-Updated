@@ -24,7 +24,26 @@ online match in the default browser on macOS; the LAN server stays running until
 you close the game window. Keep Terminal and the game window open while hosting.
 If macOS asks, allow incoming network connections for Python to host LAN games.
 
-## Deploy the public server (once)
+## Deploy the browser game on Vercel
+
+Vercel hosts the website and WebSocket server. A connected Redis database
+shares rooms between Vercel instances.
+
+1. Push this project to a GitHub repository.
+2. In Vercel, choose **Add New → Project** and import that repository.
+3. In the Vercel Marketplace, add a Redis database to the project. Make sure
+   the project has these environment variables:
+   `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
+4. Deploy (or redeploy) the project and open its `https://...vercel.app` URL.
+   The game should show **Ready** and let you create a room.
+5. Share the Vercel URL with your friends. Host a room and send them its
+   six-digit code; they open the same URL and join.
+
+No Python installation is needed for your friends. They play in a browser.
+The browser reconnects if Vercel closes a WebSocket connection. Rooms expire
+after six hours without activity.
+
+## Alternative: deploy the public server on Render
 
 Cross-Wi-Fi play requires a public server; a room code alone cannot connect
 computers on different networks. This project includes a Render blueprint in
