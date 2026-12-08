@@ -158,9 +158,16 @@ class Card:
                 f"cooldowns for {COOLDOWN_CLEAR_TURNS} turns."
             )
         if self.reaper:
-            return f"Reaper — if you stay above the target's HP for {REAPER_DURATION_TURNS} consecutive turns, execute them at the end of the final turn."
+            return (
+                "Reaper — can only be applied when the target has 75% or less of "
+                f"your HP. Stay above the target's HP for {REAPER_DURATION_TURNS} "
+                "consecutive turns to execute them at the end of the final turn."
+            )
         if self.cure:
-            return "Cure — clears your poison, lava marks, and Vampire marks from yourself."
+            return (
+                "Cure — clears your poison, lava marks, and Vampire marks from "
+                "yourself. It does not remove Reaper marks."
+            )
         if self.freeze:
             return (
                 f"Freeze — the target is frozen for {FREEZE_DURATION_TURNS} turns "
@@ -1343,6 +1350,7 @@ def resolve_card(
     *,
     cure_target_idx: int | None = None,
     attack_missed: bool | None = None,
+    roulette_opponent_indices: list[int] | None = None,
 ) -> list[str]:
     """
     Normal cards:
@@ -1492,10 +1500,15 @@ def resolve_card(
     if card.roulette:
         if not caster.cheats_enabled:
             return ["Roulette is only available while cheats are enabled."]
+        opponent_indices = (
+            range(len(players))
+            if roulette_opponent_indices is None
+            else roulette_opponent_indices
+        )
         opponents = [
             i
-            for i, player in enumerate(players)
-            if i != active and player.alive
+            for i in opponent_indices
+            if i != active and 0 <= i < len(players) and players[i].alive
         ]
         if not opponents:
             return ["Roulette has no living opponents to target."]
@@ -1515,8 +1528,11 @@ def resolve_card(
         return logs
 
     if card.reaper:
-        if caster.hp <= target.hp:
-            logs.append(f"{caster.name}'s Reaper fails because their HP is not higher than {target.name}'s.")
+        if target.hp * 4 > caster.hp * 3:
+            logs.append(
+                f"{caster.name}'s Reaper fails because {target.name} must have "
+                f"75% or less of {caster.name}'s HP."
+            )
             return logs
         target.reaper_marks.append(
             ActiveReaper(
@@ -1640,6 +1656,9 @@ def resolve_play(
     active: int,
     target_idx: int,
     borrows: list[ActiveBorrow] | None = None,
+    *,
+    cure_target_idx: int | None = None,
+    roulette_opponent_indices: list[int] | None = None,
 ) -> list[str]:
     """Resolve card effects and any steal using a single Smoke accuracy roll."""
     if borrows is None:
@@ -1651,7 +1670,9 @@ def resolve_play(
         active,
         target_idx,
         borrows,
+        cure_target_idx=cure_target_idx,
         attack_missed=missed,
+        roulette_opponent_indices=roulette_opponent_indices,
     )
     if not missed and card.steals:
         logs.extend(resolve_steal(card, players, active, target_idx, borrows))

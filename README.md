@@ -20,6 +20,12 @@ can heal teammates without applying their damage or marks to them.
 In Card Lab, Player 1 can choose **Random All** to generate a random deck for
 every player before names are collected.
 
+The desktop game also includes a cooperative **Zombies** mode. Wave 1 starts
+with one 500-HP zombie. New zombies gain 50 HP per wave, and zombie attacks
+gain 10 damage per wave (starting at 50). Zombies target a random living
+player. Defeating all zombies ends the wave; players can start the next wave
+with the on-screen button. The zombies win if all players are eliminated.
+
 To start the browser game on your computer or local Wi-Fi:
 
 ```powershell

@@ -13,7 +13,7 @@ class CureCardTests(unittest.TestCase):
 
         self.assertEqual(caster.reaper_marks, [reaper_mark])
         self.assertNotIn("Reaper", " ".join(logs))
-        self.assertNotIn("Reaper", cure.effect)
+        self.assertIn("does not remove Reaper marks", cure.effect)
 
 
 if __name__ == "__main__":

@@ -54,6 +54,7 @@ from CrashOut_Resources import (
     PP_MIN,
     STEAL_PP_COST,
     TURN_DELAY_MS,
+    apply_damage,
     ActiveBorrow,
     Card,
     Player,
@@ -96,6 +97,7 @@ from CrashOut_Resources import (
     stat_budget,
     tick_poisons_on_turn_start,
     tick_reaper_marks,
+    tick_freeze_on_turn_end,
     tick_turn_cooldowns,
     unique_card_total,
     validate_deck_export,
@@ -162,6 +164,29 @@ PLAYER_ROLL_DURATION_MS = 3000
 PLAYER_ROLL_REVEAL_MS = 2000
 PLAYER_ROLL_MAX_STEPS = 30
 BOT_ICON_PATH = PROJECT_ROOT / "assets" / "bot_icon.png"
+ZOMBIES_MODE = "Zombies"
+ZOMBIE_BASE_HEALTH = 500
+ZOMBIE_HEALTH_PER_WAVE = 50
+ZOMBIE_BASE_ATTACK_DAMAGE = 50
+ZOMBIE_DAMAGE_PER_WAVE = 10
+STATUS_ICON_FILES = {
+    "stunned": "stunned.png",
+    "smoke": "smoke.png",
+    "shield": "shield.png",
+    "lava": "lava.png",
+    "poison": "poison.png",
+    "reaper": "reaper.png",
+    "vampire": "vampire.png",
+}
+STATUS_ICON_SIZE = 28
+
+
+def _status_item_width(player: Player, status: str) -> int:
+    if status == "frozen":
+        label = f"FROZEN ({player.freeze_skip_turns})"
+        return max(48, len(label) * 6)
+    return STATUS_ICON_SIZE + 4
+
 
 UPDATE_HISTORY = (
     (
@@ -1406,6 +1431,8 @@ class RoundedTargetButton(tk.Canvas):
     def _player_number(player: Player) -> str:
         if player.name.startswith("player-"):
             return player.name.split("-", 1)[1]
+        if player.name.startswith("Zombie "):
+            return player.name.split(" ", 1)[1]
         letters = "".join(character for character in player.name if character.isalpha())
         return letters[:2].upper() or player.name
 
@@ -1548,18 +1575,59 @@ def _hud_chip_size(
     char_w = max(8, int(round(9.5 * factor)))
     width = max(int(round(HUD_CHIP_W * factor)), len(hp_text) * char_w + 28)
     height = max(int(round(HUD_CHIP_H * factor)), int(round(64 * factor)))
-    if player.alive and (
-        player.shield_charges > 0
-        or player.poisoned
-        or player.freeze_skip_turns > 0
-        or player.stun_turns > 0
-        or player.smoke_turns > 0
-    ):
+    statuses = _player_statuses(player)
+    if statuses:
         height = max(height, int(round(80 * factor)))
+        status_widths = [_status_item_width(player, status) for status in statuses]
+        status_width = sum(status_widths) + max(0, len(status_widths) - 1) * 4 + 16
+        width = max(width, status_width)
     if show_team_name:
         height += int(round(24 * factor))
     # Keep pixel-ish even sizes
     return width - (width % 2), height - (height % 2)
+
+
+def _player_statuses(player: Player) -> tuple[str, ...]:
+    if not player.alive:
+        return ()
+    statuses: list[str] = []
+    if player.stun_turns > 0:
+        statuses.append("stunned")
+    if player.freeze_skip_turns > 0:
+        statuses.append("frozen")
+    if player.smoke_turns > 0:
+        statuses.append("smoke")
+    if player.shield_charges > 0:
+        statuses.append("shield")
+    if any(card.lava_marked for card in player.hand):
+        statuses.append("lava")
+    if player.poisoned:
+        statuses.append("poison")
+    if any(mark.turns_left > 0 for mark in player.reaper_marks):
+        statuses.append("reaper")
+    if any(mark.turns_left > 0 for mark in player.vampire_marks):
+        statuses.append("vampire")
+    return tuple(statuses)
+
+
+def _status_badge_count(player: Player, status: str) -> int:
+    if status == "stunned":
+        return player.stun_turns
+    if status == "smoke":
+        return player.smoke_turns
+    if status == "shield":
+        return player.shield_charges
+    if status == "lava":
+        return sum(card.lava_marked for card in player.hand)
+    if status == "poison":
+        return sum(poison.turns_left > 0 for poison in player.poisons)
+    if status == "reaper":
+        return min(
+            mark.turns_left for mark in player.reaper_marks if mark.turns_left > 0
+        )
+    if status == "vampire":
+        return sum(mark.turns_left > 0 for mark in player.vampire_marks)
+    raise ValueError(f"Unknown status badge: {status}")
 
 
 class PixelCloseButton(tk.Canvas):
@@ -1853,6 +1921,7 @@ class PixelHudChip(tk.Canvas):
         *,
         is_active: bool,
         team_name: str | None = None,
+        status_icon_getter: Callable[[str], tk.PhotoImage],
     ) -> None:
         w, h = _hud_chip_size(player, show_team_name=team_name is not None)
         super().__init__(
@@ -1866,6 +1935,8 @@ class PixelHudChip(tk.Canvas):
         self.team_name = team_name
         self.player = player
         self.is_active = is_active
+        self._status_icon_getter = status_icon_getter
+        self._status_photos: list[tk.PhotoImage] = []
         self._width = w
         self._height = h
         self._draw()
@@ -1928,62 +1999,63 @@ class PixelHudChip(tk.Canvas):
             font=(_font_family(), hp_size, "bold"),
             justify="center",
         )
-        if self.player.alive and self.player.stun_turns > 0:
-            self.create_text(
-                cx,
-                status_y,
-                text=f"STUNNED ({self.player.stun_turns})",
-                fill=_theme().cards.selected[1],
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
-        elif self.player.alive and self.player.freeze_skip_turns > 0:
-            self.create_text(
-                cx,
-                status_y,
-                text=f"FROZEN ({self.player.freeze_skip_turns})",
-                fill=accent,
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
-        elif self.player.alive and self.player.smoke_turns > 0:
-            self.create_text(
-                cx,
-                status_y,
-                text=f"SMOKED ({self.player.smoke_turns})",
-                fill="#c5d0dc",
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
-        elif self.player.alive and self.player.shield_charges > 0:
-            self.create_text(
-                cx,
-                status_y,
-                text="SHIELD",
-                fill=accent,
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
-        elif self.player.alive and any(card.lava_marked for card in self.player.hand):
-            lava_accent = _theme().cards.poison[1]
-            self.create_text(
-                cx,
-                status_y,
-                text="LAVA",
-                fill=lava_accent,
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
-        elif self.player.alive and self.player.poisoned:
-            poison_accent = _theme().cards.poison[1]
-            self.create_text(
-                cx,
-                status_y,
-                text="POISON",
-                fill=poison_accent,
-                font=(_font_family(), status_size, "bold"),
-                justify="center",
-            )
+        statuses = _player_statuses(self.player)
+        if statuses:
+            status_widths = [
+                _status_item_width(self.player, status) for status in statuses
+            ]
+            gap = 4
+            total_width = sum(status_widths) + max(0, len(statuses) - 1) * gap
+            x = cx - total_width // 2
+            self._status_photos = []
+            for status, item_width in zip(statuses, status_widths):
+                if status == "frozen":
+                    self.create_text(
+                        x + item_width // 2,
+                        status_y,
+                        text=f"FROZEN ({self.player.freeze_skip_turns})",
+                        fill=accent,
+                        font=(
+                            _font_family(),
+                            _mc_font_size(max(7, status_size - 1)),
+                            "bold",
+                        ),
+                        justify="center",
+                    )
+                else:
+                    photo = self._status_icon_getter(status)
+                    self._status_photos.append(photo)
+                    self.create_image(
+                        x + STATUS_ICON_SIZE // 2,
+                        status_y,
+                        image=photo,
+                    )
+                    badge_text = str(_status_badge_count(self.player, status))
+                    badge_width = max(13, len(badge_text) * 6 + 4)
+                    badge_right = x + STATUS_ICON_SIZE + 3
+                    badge_top = status_y - STATUS_ICON_SIZE // 2 - 4
+                    badge_bottom = badge_top + 14
+                    self.create_oval(
+                        badge_right - badge_width,
+                        badge_top,
+                        badge_right,
+                        badge_bottom,
+                        fill=text_color,
+                        outline=accent,
+                    )
+                    self.create_text(
+                        badge_right - badge_width // 2,
+                        (badge_top + badge_bottom) // 2,
+                        text=badge_text,
+                        fill=fill,
+                        font=(
+                            _font_family(),
+                            _mc_font_size(max(7, status_size - 2)),
+                            "bold",
+                        ),
+                        justify="center",
+                    )
+                x += item_width + gap
 
 class CrashOutApp(tk.Tk):
     def __init__(self) -> None:
@@ -2045,6 +2117,7 @@ class CrashOutApp(tk.Tk):
         self._target_canvas: tk.Canvas | None = None
         self._target_window: int | None = None
         self._bot_photo_cache: dict[int, tk.PhotoImage] = {}
+        self._status_icon_cache: dict[str, tk.PhotoImage] = {}
         self.preview: RoundedCardButton | None = None
         self.preview_status: ttk.Label | None = None
         self._theme_label: tk.Canvas | None = None
@@ -2054,6 +2127,12 @@ class CrashOutApp(tk.Tk):
         self._match_started_at: float | None = None
         self._match_timer_label: tk.Label | None = None
         self._match_timer_job: str | None = None
+        self._zombie_human_count = 0
+        self._zombie_indices: set[int] = set()
+        self._zombies_spawned = 0
+        self._zombie_wave = 0
+        self._zombie_wave_waiting = False
+        self._zombie_round_acted: set[int] = set()
         self._bot_turn_job: str | None = None
         self._hud_chips: list[PixelHudChip] = []
         self._hud_bar: tk.Frame | None = None
@@ -2270,6 +2349,12 @@ class CrashOutApp(tk.Tk):
         self._play_banner = ""
         self._game_over_winner = None
         self._match_started_at = None
+        self._zombie_human_count = 0
+        self._zombie_indices = set()
+        self._zombies_spawned = 0
+        self._zombie_wave = 0
+        self._zombie_wave_waiting = False
+        self._zombie_round_acted = set()
         self._stop_match_timer()
         self._party_board = {}
         self._party_racers = []
@@ -2456,6 +2541,34 @@ class CrashOutApp(tk.Tk):
         elapsed = max(0.0, time.monotonic() - self._match_started_at)
         self._match_timer_label.configure(text=f"Time: {format_elapsed_time(elapsed)}")
         self._match_timer_job = self.after(250, self._update_match_timer)
+
+    def _spawn_zombie(self) -> None:
+        health = ZOMBIE_BASE_HEALTH + (
+            self._zombie_wave - 1
+        ) * ZOMBIE_HEALTH_PER_WAVE
+        self._zombies_spawned += 1
+        zombie = Player(
+            name=f"Zombie {self._zombies_spawned}",
+            hp=health,
+            max_hp=health,
+        )
+        zombie_idx = len(self.players)
+        self.players.append(zombie)
+        self._zombie_indices.add(zombie_idx)
+        self.append_log(
+            f"{zombie.name} joins wave {self._zombie_wave} with {health} HP."
+        )
+
+        hud_bar = self._hud_bar
+        if hud_bar is not None and hud_bar.winfo_exists():
+            chip = PixelHudChip(
+                hud_bar,
+                zombie,
+                is_active=False,
+                status_icon_getter=self._get_status_icon,
+            )
+            chip.pack(side="left", padx=6)
+            self._hud_chips.append(chip)
 
     def clear(self) -> None:
         self._stop_match_timer()
@@ -2688,6 +2801,15 @@ class CrashOutApp(tk.Tk):
                 photo = photo.subsample(factor, factor)
         self._bot_photo_cache[size] = photo
         return photo
+
+    def _get_status_icon(self, status: str) -> tk.PhotoImage:
+        if status not in STATUS_ICON_FILES:
+            raise ValueError(f"Unknown status icon: {status}")
+        if status not in self._status_icon_cache:
+            icon_path = PROJECT_ROOT / STATUS_ICON_FILES[status]
+            photo = tk.PhotoImage(master=self, file=str(icon_path))
+            self._status_icon_cache[status] = photo.zoom(7, 7).subsample(4, 4)
+        return self._status_icon_cache[status]
 
     def _draw_target_dim(self, _event: tk.Event | None = None) -> None:
         if self._target_overlay is None:
@@ -2927,6 +3049,13 @@ class CrashOutApp(tk.Tk):
         return "\n".join(lines).rstrip() or "No players in this match."
 
     def _target_subtitle(self, card: Card, target_idx: int) -> str:
+        if (
+            self.game_mode == ZOMBIES_MODE
+            and target_idx in self._zombie_indices
+        ):
+            return "attack zombie"
+        if self.game_mode == ZOMBIES_MODE and card.cure:
+            return "cure you" if target_idx == self.active else "cure player"
         if card.lullaby:
             return "chance to stun"
         if card.smoke:
@@ -2949,6 +3078,32 @@ class CrashOutApp(tk.Tk):
 
     def _card_target_indices(self, card: Card) -> list[int]:
         """Return valid targets, keeping self-only cards out of the chooser."""
+        if self.game_mode == ZOMBIES_MODE:
+            human_count = self._zombie_human_count
+            living_players = [
+                i for i in range(human_count) if self.players[i].alive
+            ]
+            if card.heal_any or card.cure:
+                return living_players
+            has_zombie_effect = (
+                card.damage > 0
+                or card.poisons
+                or card.lava
+                or card.reaper
+                or card.vampire
+                or card.freeze
+                or card.gamble
+                or card.lullaby
+                or card.smoke
+                or card.roulette
+            )
+            if has_zombie_effect:
+                return [
+                    i
+                    for i in sorted(self._zombie_indices)
+                    if self.players[i].alive
+                ]
+            return [self.active] if self.players[self.active].alive else []
         if self.game_mode == "Teams":
             team = self.team_assignments[self.active]
             teammates = [
@@ -3644,7 +3799,8 @@ class CrashOutApp(tk.Tk):
             center,
             (
                 "Choose Standard to battle, Teams to fight alongside assigned "
-                "teammates, or Party to race across a shared Tetris board."
+                "teammates, Party to race across a shared Tetris board, or Zombies "
+                "to survive against a growing horde."
             ),
             tint,
             fg=theme.body_fg,
@@ -3663,7 +3819,7 @@ class CrashOutApp(tk.Tk):
         game_mode = ttk.Combobox(
             form,
             textvariable=self.game_mode_var,
-            values=["Standard", "Teams", "Party"],
+            values=["Standard", "Teams", "Party", ZOMBIES_MODE],
             state="readonly",
             width=18,
             font=(_font_family(), 16),
@@ -4145,9 +4301,13 @@ class CrashOutApp(tk.Tk):
         self.game_mode = self.game_mode_var.get()
         party = self.game_mode == "Party"
         teams = self.game_mode == "Teams"
+        zombies = self.game_mode == ZOMBIES_MODE
         player_counts = (
             [f"{count} players" for count in range(2, 5)]
             if party
+            else ["1 player"]
+            + [f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)]
+            if zombies
             else [f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)]
             if teams
             else ["1 — vs bot"]
@@ -4170,12 +4330,19 @@ class CrashOutApp(tk.Tk):
                 "5 / 3 / 2 / 0 points."
                 if party
                 else (
-                    "Teams: after each deck, enter a team name and then a player "
-                    "name. Players entering the same team name join that team. "
-                    "Type a player count of 2 or more in Match size. Share "
-                    "healing with teammates; damage and marks are ignored."
-                    if teams
-                    else self._setup_rules_text(int(self.deck_size_var.get()))
+                    "Zombies: start with one 500-HP zombie. Defeat the wave, "
+                    "then press Start Wave to continue. Each wave has as many zombies "
+                    "as its wave number; "
+                    "zombie health increases by 50 and damage by 10 per wave."
+                    if zombies
+                    else (
+                        "Teams: after each deck, enter a team name and then a player "
+                        "name. Players entering the same team name join that team. "
+                        "Type a player count of 2 or more in Match size. Share "
+                        "healing with teammates; damage and marks are ignored."
+                        if teams
+                        else self._setup_rules_text(int(self.deck_size_var.get()))
+                    )
                 )
             ),
             wraplength=720,
@@ -5598,7 +5765,7 @@ class CrashOutApp(tk.Tk):
     def start_match(self) -> None:
         assert self.settings is not None
         self._cheat_saved_hands.clear()
-        if self.settings.vs_bot:
+        if self.settings.vs_bot and self.game_mode != ZOMBIES_MODE:
             bot_deck = self._randomized_bot_deck or make_bot_deck(
                 self.settings.power_points, self.settings.deck_size
             )
@@ -5623,10 +5790,16 @@ class CrashOutApp(tk.Tk):
         for i, name in enumerate(self.player_names):
             if i < len(self.players):
                 self.players[i].name = name
+        self._zombie_human_count = len(self.players)
+        self._zombie_indices = set()
+        self._zombies_spawned = 0
+        self._zombie_wave = 1 if self.game_mode == ZOMBIES_MODE else 0
+        self._zombie_wave_waiting = False
+        self._zombie_round_acted = set()
         self._match_kills = [0 for _ in self.players]
         self._match_damage = [0 for _ in self.players]
         self._leaderboard_pending = self.game_mode in ("Standard", "Teams")
-        starting_player = random.choice(self.players)
+        starting_player = random.choice(self.players[: self._zombie_human_count])
         self.active = self.players.index(starting_player)
         self._team_last_active = {}
         if (
@@ -5639,6 +5812,8 @@ class CrashOutApp(tk.Tk):
         self._borrows = []
         self._game_log = []
         self._match_started_at = time.monotonic()
+        if self.game_mode == ZOMBIES_MODE:
+            self._spawn_zombie()
         self._stop_match_timer()
         if self.settings.vs_bot:
             play_sfx(SFX_MATCH_START)
@@ -6530,7 +6705,12 @@ class CrashOutApp(tk.Tk):
         )
         number.place(relx=0.5, rely=0.5, anchor="center")
 
-        total_steps = player_roll_step_count(len(self.players))
+        roll_count = (
+            self._zombie_human_count
+            if self.game_mode == ZOMBIES_MODE
+            else len(self.players)
+        )
+        total_steps = player_roll_step_count(roll_count)
         roll_started_at = time.monotonic()
         roll_deadline = roll_started_at + PLAYER_ROLL_DURATION_MS / 1000
 
@@ -6545,7 +6725,7 @@ class CrashOutApp(tk.Tk):
         def roll(step: int = 0) -> None:
             now = time.monotonic()
             if step < total_steps and now < roll_deadline:
-                shown_idx = (step * 3 + final_idx) % len(self.players)
+                shown_idx = (step * 3 + final_idx) % roll_count
                 number.configure(text=roll_label(shown_idx))
                 delay_ms = player_roll_frame_delay_ms(
                     roll_started_at, step, total_steps, now
@@ -6555,11 +6735,14 @@ class CrashOutApp(tk.Tk):
             number.configure(text=roll_label(final_idx))
             play_sfx(SFX_TURN_START)
             def begin_match() -> None:
-                start_msg = (
-                    "Craftable cards shuffled and dealt! "
-                    if not self.settings.vs_bot
-                    else "Match started. "
-                )
+                if self.game_mode == ZOMBIES_MODE:
+                    start_msg = "The zombie horde is coming! "
+                else:
+                    start_msg = (
+                        "Craftable cards shuffled and dealt! "
+                        if not self.settings.vs_bot
+                        else "Match started. "
+                    )
                 self.show_play(
                     start_msg + f"{self.players[final_idx].name}'s turn."
                 )
@@ -6719,6 +6902,7 @@ class CrashOutApp(tk.Tk):
                 p,
                 is_active=(i == self.active),
                 team_name=team_name,
+                status_icon_getter=self._get_status_icon,
             )
             chip.pack(side="left", padx=6)
             self._hud_chips.append(chip)
@@ -6767,6 +6951,22 @@ class CrashOutApp(tk.Tk):
 
         action = tk.Frame(play_area, bg=_theme().screen_bg)
         action.pack(fill="both", expand=True)
+
+        if self.game_mode == ZOMBIES_MODE and self._zombie_wave_waiting:
+            ttk.Label(
+                action,
+                text=f"Wave {self._zombie_wave} cleared!",
+                style="Body.TLabel",
+            ).pack(pady=(40, 16))
+            ThemedArtButton(
+                action,
+                text=f"Start Wave {self._zombie_wave + 1}",
+                command=self._start_next_zombie_wave,
+                width=260,
+                height=56,
+                palette="selected",
+            ).pack()
+            return
 
         if not player.alive:
             self.after(TURN_DELAY_MS, self.advance_turn)
@@ -6880,7 +7080,21 @@ class CrashOutApp(tk.Tk):
                 self.append_log("  " + line)
         else:
             for line in resolve_play(
-                card, self.players, self.active, target_idx, self._borrows
+                card,
+                self.players,
+                self.active,
+                target_idx,
+                self._borrows,
+                cure_target_idx=(
+                    target_idx
+                    if self.game_mode == ZOMBIES_MODE and card.cure
+                    else None
+                ),
+                roulette_opponent_indices=(
+                    sorted(self._zombie_indices)
+                    if self.game_mode == ZOMBIES_MODE and card.roulette
+                    else None
+                ),
             ):
                 self.append_log("  " + line)
         self._record_new_deaths(before_hp, card.name)
@@ -6935,6 +7149,8 @@ class CrashOutApp(tk.Tk):
             set_sfx_muted(False)
 
     def after_resolve(self) -> None:
+        if self.game_mode == ZOMBIES_MODE:
+            self._zombie_round_acted.add(self.active)
         winner = check_winner(self.players)
         if self._party_duel_active:
             if winner is not None:
@@ -6946,9 +7162,18 @@ class CrashOutApp(tk.Tk):
         if match_winner is not None:
             self.show_game_over(match_winner)
             return
+        if self.game_mode == ZOMBIES_MODE and self._zombie_wave_is_cleared():
+            self._zombie_wave_waiting = True
+            self.show_play(f"Wave {self._zombie_wave} cleared!")
+            return
         self.advance_turn()
 
     def _match_winner_name(self) -> str | None:
+        if self.game_mode == ZOMBIES_MODE:
+            human_count = self._zombie_human_count
+            if not any(player.alive for player in self.players[:human_count]):
+                return "Zombies"
+            return None
         if self.game_mode == "Teams":
             living_teams = {
                 self.team_assignments[index]
@@ -6990,6 +7215,9 @@ class CrashOutApp(tk.Tk):
         state = self.__dict__
         players = state["players"]
         active = state["active"]
+        if state.get("game_mode") == ZOMBIES_MODE:
+            human_count = state.get("_zombie_human_count", len(players))
+            return next_alive_index(players[:human_count], active)
         assignments = state.get("team_assignments", [])
         if (
             state.get("game_mode", "Standard") == "Teams"
@@ -7013,8 +7241,109 @@ class CrashOutApp(tk.Tk):
                         return index
         return next_alive_index(players, active)
 
+    def _zombie_round_ready(self) -> bool:
+        living_humans = {
+            index
+            for index, player in enumerate(
+                self.players[: self._zombie_human_count]
+            )
+            if player.alive
+        }
+        return bool(living_humans) and living_humans.issubset(
+            self._zombie_round_acted
+        )
+
+    def _run_zombie_round(self) -> None:
+        damage = ZOMBIE_BASE_ATTACK_DAMAGE + (
+            self._zombie_wave - 1
+        ) * ZOMBIE_DAMAGE_PER_WAVE
+        for zombie_idx in sorted(self._zombie_indices):
+            zombie = self.players[zombie_idx]
+            if not zombie.alive:
+                continue
+            before_hp = self._snapshot_hp()
+            for line in tick_poisons_on_turn_start(zombie, self.players):
+                self.append_log("  " + line)
+            self._record_new_deaths(before_hp, "Poison")
+            if not zombie.alive:
+                continue
+            if zombie.stun_turns > 0:
+                zombie.stun_turns -= 1
+                self.append_log(f"{zombie.name} is stunned and misses its attack.")
+            else:
+                living_humans = [
+                    index
+                    for index, player in enumerate(
+                        self.players[: self._zombie_human_count]
+                    )
+                    if player.alive
+                ]
+                if not living_humans:
+                    return
+                target_idx = random.choice(living_humans)
+                target = self.players[target_idx]
+                self.append_log(
+                    f"{zombie.name} attacks {target.name} for "
+                    f"{damage} damage."
+                )
+                before_hp = self._snapshot_hp()
+                for line in apply_damage(
+                    target,
+                    damage,
+                    players=self.players,
+                    source_frozen=zombie.freeze_skip_turns > 0,
+                ):
+                    self.append_log("  " + line)
+                self._record_new_deaths(before_hp, "Zombie")
+            for line in tick_freeze_on_turn_end(self.players, zombie_idx):
+                self.append_log("  " + line)
+            for line in tick_turn_cooldowns(self.players, zombie_idx):
+                self.append_log("  " + line)
+
+    def _zombie_wave_is_cleared(self) -> bool:
+        return bool(self._zombie_indices) and not any(
+            self.players[index].alive for index in self._zombie_indices
+        )
+
+    def _start_next_zombie_wave(self) -> None:
+        if not self._zombie_wave_waiting:
+            return
+        self._zombie_wave_waiting = False
+        self._zombie_wave += 1
+        self._zombie_round_acted.clear()
+        self.append_log(f"Wave {self._zombie_wave} begins.")
+        for zombie_idx in sorted(self._zombie_indices, reverse=True):
+            if zombie_idx < len(self.players):
+                del self.players[zombie_idx]
+            if zombie_idx < len(self._hud_chips):
+                self._hud_chips.pop(zombie_idx).destroy()
+            self._death_causes.pop(zombie_idx, None)
+        self._zombie_indices.clear()
+        for _ in range(self._zombie_wave):
+            self._spawn_zombie()
+        self.advance_turn()
+
     def advance_turn(self) -> None:
+        if self.game_mode == ZOMBIES_MODE and self._zombie_wave_waiting:
+            self.show_play(f"Wave {self._zombie_wave} cleared!")
+            return
         while True:
+            if self.game_mode == ZOMBIES_MODE:
+                winner = self._match_winner_name()
+                if winner is not None:
+                    self.show_game_over(winner)
+                    return
+                if self._zombie_round_ready():
+                    self._zombie_round_acted.clear()
+                    self._run_zombie_round()
+                    winner = self._match_winner_name()
+                    if winner is not None:
+                        self.show_game_over(winner)
+                        return
+                    if self._zombie_wave_is_cleared():
+                        self._zombie_wave_waiting = True
+                        self.show_play(f"Wave {self._zombie_wave} cleared!")
+                        return
             nxt = self._next_turn_index()
             if nxt is None:
                 if self._party_duel_active:
@@ -7043,6 +7372,11 @@ class CrashOutApp(tk.Tk):
             ):
                 self.append_log("  " + line)
             self._record_new_deaths(before_hp, "Reaper")
+            if self.game_mode == ZOMBIES_MODE:
+                winner = self._match_winner_name()
+                if winner is not None:
+                    self.show_game_over(winner)
+                    return
             if not self.players[self.active].alive:
                 winner = (
                     check_winner(self.players)
@@ -7055,6 +7389,8 @@ class CrashOutApp(tk.Tk):
                     else:
                         self.show_game_over(winner)
                     return
+                if self.game_mode == ZOMBIES_MODE:
+                    self._zombie_round_acted.add(self.active)
                 continue
             before_hp = self._snapshot_hp()
             poison_damage_callback = None
@@ -7083,6 +7419,8 @@ class CrashOutApp(tk.Tk):
                     else:
                         self.show_game_over(winner)
                     return
+                if self.game_mode == ZOMBIES_MODE:
+                    self._zombie_round_acted.add(self.active)
                 continue
             stunned_player = self.players[self.active]
             if stunned_player.stun_turns > 0:
@@ -7114,6 +7452,8 @@ class CrashOutApp(tk.Tk):
                     else:
                         self.show_game_over(winner)
                     return
+                if self.game_mode == ZOMBIES_MODE:
+                    self._zombie_round_acted.add(self.active)
                 continue
             break
         if not self.players[self.active].is_bot:
@@ -7129,8 +7469,17 @@ class CrashOutApp(tk.Tk):
         self.clear()
         theme = _theme()
         vs_bot = self.settings is not None and self.settings.vs_bot
-        human_won = vs_bot and winner is not None and winner != BOT_NAME
-        if vs_bot:
+        zombies_mode = self.game_mode == ZOMBIES_MODE
+        human_won = (
+            winner == "Players"
+            if zombies_mode
+            else vs_bot and winner is not None and winner != BOT_NAME
+        )
+        if zombies_mode:
+            bg = theme.win_bg if human_won else theme.lose_bg
+            fg = "#e8f8ee" if human_won else "#ffe8e0"
+            play_sfx(SFX_WIN if human_won else SFX_LOSE)
+        elif vs_bot:
             bg = theme.win_bg if human_won else theme.lose_bg
             fg = "#e8f8ee" if human_won else "#ffe8e0"
             play_sfx(SFX_WIN if human_won else SFX_LOSE)
@@ -7140,7 +7489,10 @@ class CrashOutApp(tk.Tk):
             play_sfx(SFX_WIN if winner is not None else SFX_LOSE)
         self._set_screen_bg(bg)
         center = self._open_menu_panel(bg)
-        title = "-=You Win=-" if human_won else "-=Game Over=-"
+        if zombies_mode:
+            title = "-=Players Win=-" if human_won else "-=Zombies Win=-"
+        else:
+            title = "-=You Win=-" if human_won else "-=Game Over=-"
         self._menu_text(
             center,
             title,
@@ -7161,7 +7513,21 @@ class CrashOutApp(tk.Tk):
             size=22,
             pady=(0, 6),
         )
-        if not human_won:
+        if zombies_mode:
+            msg = (
+                "All zombies have been defeated!"
+                if human_won
+                else "The zombies eliminated all players."
+            )
+            self._menu_text(
+                center,
+                msg,
+                bg,
+                fg=fg,
+                size=24,
+                pady=20,
+            )
+        elif not human_won:
             msg = f"{winner} wins!" if winner else "No one left standing."
             self._menu_text(
                 center,
