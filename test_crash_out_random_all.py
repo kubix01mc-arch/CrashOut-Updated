@@ -74,6 +74,7 @@ class RandomAllDeckTests(unittest.TestCase):
         app = SimpleNamespace(
             settings=rules.MatchSettings(1, 500, 100, 3),
             game_mode="Standard",
+            team_mode=False,
             _cheat_saved_hands={},
             _randomized_bot_deck=randomized_bot_deck,
             crafted=[rules.Card(1, "Player card", 0, 10)],

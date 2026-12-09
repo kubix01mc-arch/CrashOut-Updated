@@ -46,6 +46,13 @@ class LeaderboardStore:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS recorded_matches (
+                match_id TEXT PRIMARY KEY
+            )
+            """
+        )
         return connection
 
     def record_match(
@@ -53,6 +60,7 @@ class LeaderboardStore:
         players: Iterable[tuple[str, bool, int, int]],
         *,
         teams: bool,
+        match_id: str | None = None,
     ) -> None:
         prefix = "team" if teams else "solo"
         win_column = f"{prefix}_wins"
@@ -93,6 +101,13 @@ class LeaderboardStore:
         """
         with closing(self._connect()) as connection:
             with connection:
+                if match_id:
+                    inserted = connection.execute(
+                        "INSERT OR IGNORE INTO recorded_matches (match_id) VALUES (?)",
+                        (match_id,),
+                    )
+                    if inserted.rowcount == 0:
+                        return
                 for name_key, (name, won, kills, damage) in grouped.items():
                     if not won and kills == 0 and damage == 0:
                         continue

@@ -59,7 +59,7 @@ class SurrenderTests(unittest.TestCase):
             players=players,
             active=1,
             game_mode="Standard",
-            _party_duel_active=False,
+            team_mode=False,
             pending_card=object(),
             pending_target_idx=0,
             _cancel_bot_turn=Mock(),
@@ -147,16 +147,45 @@ class TeamHealingTests(unittest.TestCase):
         self.assertEqual(teammate.hp, 425)
 
 
+class StandardModePickerTests(unittest.TestCase):
+    def test_teams_are_selected_under_standard_and_require_two_players(self) -> None:
+        mode_var = Mock()
+        mode_var.get.return_value = "1 — vs bot"
+        app = SimpleNamespace(
+            game_mode_var=SimpleNamespace(get=lambda: "Standard"),
+            standard_mode_var=SimpleNamespace(get=lambda: "Teams"),
+            _standard_mode_label=Mock(),
+            _standard_mode_picker=Mock(),
+            _player_count_picker=Mock(),
+            mode_var=mode_var,
+            _set_menu_text=Mock(),
+            _setup_rules_text=lambda _size: "Standard rules",
+            _setup_rules_label=None,
+            deck_size_var=SimpleNamespace(get=lambda: 10),
+            _setup_start_button=Mock(),
+        )
+
+        ui.CrashOutApp._on_game_mode_changed(app)
+
+        values = app._player_count_picker.configure.call_args.kwargs["values"]
+        self.assertEqual(app.game_mode, "Standard")
+        self.assertTrue(app.team_mode)
+        self.assertEqual(values[0], "2 players")
+        mode_var.set.assert_called_once_with("2 players")
+        app._standard_mode_label.grid.assert_called_once_with()
+        app._standard_mode_picker.grid.assert_called_once_with()
+
+
 class TeamModeTests(unittest.TestCase):
     def test_uneven_two_team_turns_alternate_teams(self) -> None:
         players = [rules.Player(f"Player {index}", 500, 1000) for index in range(3)]
         app = SimpleNamespace(
             players=players,
             active=0,
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             _team_last_active={"red": 0},
-            _party_duel_active=False,
             _snapshot_hp=lambda: [player.hp for player in players],
             _record_new_deaths=lambda *_args: None,
             append_log=lambda _line: None,
@@ -184,7 +213,8 @@ class TeamModeTests(unittest.TestCase):
         app = SimpleNamespace(
             _cheat_saved_hands=set(),
             settings=rules.MatchSettings(4, 500, 100),
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["solo", "red", "red", "solo2"],
             player_names=[],
             all_player_decks=[[] for _ in players],
@@ -209,7 +239,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_mercy_can_target_every_living_player_in_team_mode(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue", "blue"],
             active=0,
             players=[
@@ -230,7 +261,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_players_with_matching_team_names_join_the_same_team(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             settings=rules.MatchSettings(3, 500, 100, 10),
             team_assignments=[],
             team_display_names={},
@@ -248,7 +280,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_match_requires_two_distinct_teams(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             settings=rules.MatchSettings(2, 500, 100, 10),
             team_assignments=["red"],
             team_display_names={"red": "Red"},
@@ -272,7 +305,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_healing_card_can_target_teammates_and_opponents(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue", "blue"],
             active=0,
             players=[rules.Player(str(i), 500, 1000) for i in range(4)],
@@ -285,7 +319,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_damage_only_card_cannot_target_teammates(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             active=0,
             players=[rules.Player(str(i), 500, 1000) for i in range(3)],
@@ -298,7 +333,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_healing_only_card_targets_self_and_teammates(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             active=0,
             players=[rules.Player(str(i), 500, 1000) for i in range(3)],
@@ -311,7 +347,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_cure_can_target_living_teammates(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue", "red"],
             active=0,
             players=[
@@ -336,7 +373,8 @@ class TeamModeTests(unittest.TestCase):
         app = SimpleNamespace(
             _overlay_host=object(),
             _target_buttons=[],
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "blue", "blue"],
             team_display_names={"red": "Red"},
             players=players,
@@ -423,13 +461,15 @@ class TeamModeTests(unittest.TestCase):
             pending_card=card,
             players=[player, teammate, opponent],
             active=0,
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             _borrows=[],
             _hide_target_overlay=lambda: None,
             append_log=logs.append,
             _snapshot_hp=lambda: [p.hp for p in (player, teammate, opponent)],
             _record_new_deaths=lambda *_args: None,
+            _award_survival_kills=Mock(),
             _show_hp_floaters=lambda _before: False,
             _complete_play=lambda **_kwargs: None,
         )
@@ -471,13 +511,15 @@ class TeamModeTests(unittest.TestCase):
             pending_card=cure,
             players=[caster, teammate, opponent],
             active=0,
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             _borrows=[],
             _hide_target_overlay=lambda: None,
             append_log=logs.append,
             _snapshot_hp=lambda: [p.hp for p in (caster, teammate, opponent)],
             _record_new_deaths=lambda *_args: None,
+            _award_survival_kills=Mock(),
             _show_hp_floaters=lambda _before: False,
             _complete_play=lambda **_kwargs: None,
         )
@@ -498,7 +540,8 @@ class TeamModeTests(unittest.TestCase):
 
     def test_team_wins_when_all_opponents_are_out(self) -> None:
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=["red", "red", "blue"],
             team_display_names={"red": "Red", "blue": "Blue"},
             players=[
@@ -519,7 +562,8 @@ class TeamModeTests(unittest.TestCase):
             for index in range(5)
         ]
         app = SimpleNamespace(
-            game_mode="Teams",
+            game_mode="Standard",
+            team_mode=True,
             team_assignments=assignments,
             team_display_names={team: team.title() for team in assignments},
             players=players,

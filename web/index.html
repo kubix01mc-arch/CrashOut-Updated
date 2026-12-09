@@ -30,6 +30,25 @@
           <input id="name" maxlength="20" value="Player" />
         </div>
         <div class="form-row">
+          <span class="form-label">Game mode</span>
+          <select id="game-mode">
+            <option value="Standard">Standard</option>
+            <option value="Survival Draft">Survival Draft</option>
+            <option value="Zombie Tower">Zombie Tower</option>
+          </select>
+        </div>
+        <div class="form-row" id="standard-mode-row">
+          <span class="form-label">Standard mode</span>
+          <select id="standard-mode">
+            <option value="Solo">Solo</option>
+            <option value="Teams">Teams</option>
+          </select>
+        </div>
+        <div class="form-row" id="team-name-row">
+          <span class="form-label">Team name (Teams only)</span>
+          <input id="team-name" maxlength="20" placeholder="YOUR TEAM" />
+        </div>
+        <div class="form-row">
           <span class="form-label">Match size</span>
           <select id="match-size">
             <option value="1">1 — vs bot</option>
@@ -74,12 +93,27 @@
         </div>
         <p class="hint" id="host-hint"></p>
       </div>
+      <button id="btn-show-leaderboards" class="btn">Leaderboards</button>
+    </section>
+
+    <!-- LEADERBOARDS -->
+    <section id="screen-leaderboards" class="screen hidden">
+      <h1>Leaderboards</h1>
+      <div class="leaderboard-metrics">
+        <button class="btn" data-leaderboard-metric="wins">Wins</button>
+        <button class="btn" data-leaderboard-metric="kills">Kills</button>
+        <button class="btn" data-leaderboard-metric="damage">Damage</button>
+      </div>
+      <p id="leaderboard-status" class="hint"></p>
+      <ol id="leaderboard-list" class="leaderboard-list"></ol>
+      <button id="btn-leaderboard-back" class="btn">Back</button>
     </section>
 
     <!-- LOBBY -->
     <section id="screen-lobby" class="screen hidden">
       <h1>CRASH OUT</h1>
       <p class="banner">Room <span id="lobby-code" class="code-badge"></span></p>
+      <p class="hint" id="lobby-mode"></p>
       <ul id="seat-list" class="seat-list"></ul>
       <p class="hint" id="lobby-hint"></p>
       <button id="btn-start-craft" class="art-btn wide hidden" data-label="Start Card Lab" data-palette="selected"></button>
@@ -104,6 +138,7 @@
           <canvas class="unique-card" data-u="gamble" id="pick-gamble" width="120" height="168" role="button" tabindex="0" aria-label="Gamble"></canvas>
           <canvas class="unique-card" data-u="lullaby" id="pick-lullaby" width="120" height="168" role="button" tabindex="0" aria-label="Lullaby"></canvas>
           <canvas class="unique-card" data-u="smoke" id="pick-smoke" width="120" height="168" role="button" tabindex="0" aria-label="Smoke"></canvas>
+          <canvas class="unique-card" data-u="freeze" id="pick-freeze" width="120" height="168" role="button" tabindex="0" aria-label="Freeze"></canvas>
         </div>
         <label class="slider-label">Damage (rest = heal)
           <input type="range" id="dmg-slider" min="0" max="100" value="50" />
@@ -112,18 +147,63 @@
         <button id="btn-craft" class="art-btn wide" data-label="Craft card" data-palette="selected"></button>
         <button id="btn-finish-craft" class="art-btn wide hidden" data-label="Finish Mercy" data-palette="heal"></button>
       </div>
+      <div id="craft-tools" class="join-row">
+        <button id="btn-random-deck" class="art-btn" data-label="Random Deck" data-palette="selected"></button>
+        <button id="btn-random-all" class="art-btn hidden" data-label="Random All" data-palette="selected"></button>
+        <button id="btn-import-deck" class="art-btn" data-label="Import Deck" data-palette="normal"></button>
+        <button id="btn-export-deck" class="art-btn hidden" data-label="Export Deck" data-palette="heal"></button>
+        <input id="deck-file" type="file" accept="application/json,.json" class="hidden" />
+      </div>
       <div id="craft-deck" class="hand two-row"></div>
       <p id="craft-waiting" class="hint hidden">Waiting for other players…</p>
+    </section>
+
+    <!-- SURVIVAL DRAFT AUCTION -->
+    <section id="screen-auction" class="screen hidden">
+      <h1>Survival Draft</h1>
+      <p class="banner" id="auction-status"></p>
+      <div id="auction-card" class="hand"></div>
+      <p class="hint" id="auction-balance"></p>
+      <div id="auction-controls" class="join-row hidden">
+        <input type="number" id="auction-bid" min="1" step="1" />
+        <button id="btn-auction-bid" class="art-btn" data-label="Bid" data-palette="selected"></button>
+        <button id="btn-auction-pass" class="art-btn" data-label="Pass" data-palette="normal"></button>
+      </div>
+      <p class="hint">Passing withdraws you from this card only.</p>
+      <details class="log-box">
+        <summary>Log</summary>
+        <div id="auction-log" class="log"></div>
+      </details>
     </section>
 
     <!-- PLAY -->
     <section id="screen-play" class="screen hidden">
       <h1>CRASH OUT</h1>
+      <p id="match-timer" class="hint"></p>
       <div id="hud" class="hud"></div>
+      <div id="role-reveal" class="panel hidden">
+        <h2>Zombie Tower — Crew Roles</h2>
+        <ul id="role-list" class="seat-list"></ul>
+        <button id="btn-role-continue" class="art-btn" data-label="Continue" data-palette="selected"></button>
+      </div>
       <p id="turn-banner" class="banner"></p>
       <div id="hand" class="hand two-row"></div>
+      <div id="survival-trade-controls" class="panel hidden">
+        <p>Trade one of your cards for one card from another player.</p>
+        <select id="trade-target"></select>
+        <select id="trade-offered-card"></select>
+        <button id="btn-trade-offer" class="art-btn" data-label="Propose trade" data-palette="selected"></button>
+      </div>
+      <div id="survival-trade-response" class="panel hidden">
+        <p id="trade-offer-description"></p>
+        <select id="trade-requested-card"></select>
+        <button id="btn-trade-accept" class="art-btn" data-label="Accept trade" data-palette="heal"></button>
+        <button id="btn-trade-reject" class="art-btn" data-label="Reject trade" data-palette="heavy_hit"></button>
+      </div>
       <div id="targets" class="targets hidden"></div>
       <button id="btn-cancel-target" class="art-btn hidden" data-label="Cancel" data-palette="heavy_hit"></button>
+      <button id="btn-next-floor" class="art-btn hidden" data-label="Start next floor" data-palette="selected"></button>
+      <button id="btn-surrender" class="art-btn hidden" data-label="Surrender" data-palette="heavy_hit"></button>
       <details class="log-box">
         <summary>Log</summary>
         <div id="play-log" class="log"></div>
@@ -133,8 +213,10 @@
     <!-- GAME OVER -->
     <section id="screen-over" class="screen hidden">
       <h1 id="over-title">Game over</h1>
-      <p class="hint">Refresh the page for a new match.</p>
+      <p id="over-summary" class="hint"></p>
+      <ul id="over-players" class="seat-list"></ul>
       <div id="over-log" class="log"></div>
+      <button id="btn-new-match" class="art-btn wide" data-label="New Match" data-palette="selected"></button>
     </section>
 
     <p id="toast" class="toast hidden"></p>

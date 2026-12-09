@@ -12,6 +12,9 @@
   let uniquePick = null;
   let deckSize = 10;
   let theme = null;
+  let roleRevealCode = null;
+  let timerBaseSeconds = 0;
+  let timerAnchor = Date.now();
   const query = new URLSearchParams(location.search);
   const queryJoinCode = query.get("join") || "";
   const requestedJoinCode = /^[0-9]{6}$/.test(queryJoinCode) ? queryJoinCode : "";
@@ -57,12 +60,23 @@
     gamble: { label: "Gamble", palette: "selected", flag: "gamble", can: "gamble", zeroBudget: true },
     lullaby: { label: "Lullaby", palette: "selected", flag: "lullaby", can: "lullaby", zeroBudget: true },
     smoke: { label: "Smoke", palette: "selected", flag: "smoke", can: "smoke", zeroBudget: true },
+    freeze: { label: "Freeze", palette: "selected", flag: "freeze", can: "freeze", zeroBudget: true },
   };
 
   const $ = (id) => document.getElementById(id);
-  const screens = ["home", "lobby", "craft", "play", "over"];
+  const screens = [
+    "home",
+    "leaderboards",
+    "lobby",
+    "craft",
+    "auction",
+    "play",
+    "over",
+  ];
 
   const matchSize = $("match-size");
+  const gameMode = $("game-mode");
+  const standardMode = $("standard-mode");
   for (let count = 5; count <= 100; count += 1) {
     const option = document.createElement("option");
     option.value = String(count);
@@ -235,10 +249,23 @@
 
   function setupRulesText() {
     const n = deckSize;
+    const mode = gameMode.value;
+    if (mode === "Survival Draft") {
+      $("setup-rules").textContent =
+        "Auction for cards with Jelly Beans. Each player starts with 500 beans; " +
+        "kills earn 50 and a match win earns 100.";
+      return;
+    }
+    if (mode === "Zombie Tower") {
+      $("setup-rules").textContent =
+        "Co-op survival: defeat the Zombies on each floor. Floors grow by one " +
+        "Zombie; survivors gain health between floors.";
+      return;
+    }
     const lines = [
       `Max HP = 2× starting. Last card (${n}) = Mercy (25 heal any target).`,
       `Deck size 3–20.`,
-      "Special cards: Steal, Heavy Hit, Shield, Poison, Exodia, Floor is Lava, Reaper, Vampire, and Cure.",
+      "Special cards: Steal, Heavy Hit, Shield, Poison, Exodia, Floor is Lava, Reaper, Vampire, Cure, Gamble, Lullaby, Smoke, and Freeze.",
     ];
     if (n >= 12) {
       lines.push("12+ cards: duplicate types allowed (uniques still one each).");
@@ -249,7 +276,23 @@
     if (match === 1) {
       lines.push("Vs bot: Steal is disabled.");
     }
+    if (standardMode.value === "Teams") {
+      lines.push("Enter a team name; at least two different teams are required.");
+    }
     $("setup-rules").textContent = lines.join("\n");
+  }
+
+  function updateModeOptions() {
+    const mode = gameMode.value;
+    const standard = mode === "Standard";
+    $("standard-mode-row").classList.toggle("hidden", !standard);
+    if (mode === "Survival Draft") {
+      matchSize.value = String(Math.max(2, Number(matchSize.value)));
+      matchSize.querySelector('option[value="1"]').disabled = true;
+    } else {
+      matchSize.querySelector('option[value="1"]').disabled = false;
+    }
+    setupRulesText();
   }
 
   function syncDeckLabel() {
@@ -324,16 +367,118 @@
         hostToken = msg.host_token || null;
         saveResumeInfo(msg.code, token, hostToken);
         state = msg.state;
+        syncMatchTimer();
         if (state.phase === "game_over") clearResumeInfo();
         render();
         return;
       }
       if (msg.type === "state") {
         state = msg.state;
+        syncMatchTimer();
         if (state.phase === "game_over") clearResumeInfo();
         render();
+        return;
+      }
+      if (msg.type === "deck_export") {
+        downloadDeck(msg.deck);
+        return;
+      }
+      if (msg.type === "deck_imported") {
+        toast(msg.message || "Deck imported");
       }
     };
+  }
+
+  function downloadDeck(deck) {
+    if (!deck || typeof deck !== "object") {
+      toast("The server returned an invalid deck export");
+      return;
+    }
+    const blob = new Blob([JSON.stringify(deck, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const baseName = String(deck.name || "Crash Out Deck")
+      .replace(/[<>:"/\\|?*]/g, "_")
+      .trim();
+    link.href = url;
+    link.download = `${baseName || "Crash Out Deck"}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  function formatElapsed(seconds) {
+    const total = Math.max(0, Math.floor(seconds));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const remaining = total % 60;
+    return hours
+      ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remaining).padStart(2, "0")}`
+      : `${minutes}:${String(remaining).padStart(2, "0")}`;
+  }
+
+  function syncMatchTimer() {
+    timerBaseSeconds = Math.max(
+      0,
+      Number(state?.match_elapsed_seconds) || 0
+    );
+    timerAnchor = Date.now();
+  }
+
+  function updateMatchTimer() {
+    if (!state || !["play", "floor_clear", "trade_response", "game_over"].includes(state.phase)) {
+      $("match-timer").textContent = "";
+      return 0;
+    }
+    const elapsed =
+      timerBaseSeconds +
+      (state.phase === "game_over"
+        ? 0
+        : Math.floor((Date.now() - timerAnchor) / 1000));
+    $("match-timer").textContent = `Match time: ${formatElapsed(elapsed)}`;
+    return elapsed;
+  }
+
+  async function loadLeaderboards(metric = "wins") {
+    show("leaderboards");
+    $("leaderboard-status").textContent = "Loading…";
+    $("leaderboard-list").innerHTML = "";
+    try {
+      const response = await fetch(
+        `/api/leaderboards?metric=${encodeURIComponent(metric)}`
+      );
+      if (!response.ok) {
+        throw new Error(`Leaderboard request failed (HTTP ${response.status}).`);
+      }
+      const data = await response.json();
+      const fields = {
+        wins: ["solo_wins", "team_wins"],
+        kills: ["solo_kills", "team_kills"],
+        damage: ["solo_damage", "team_damage"],
+      }[metric];
+      if (!fields || !Array.isArray(data.entries)) {
+        throw new Error("The server returned invalid leaderboard data.");
+      }
+      const list = $("leaderboard-list");
+      data.entries.forEach((entry) => {
+        const solo = Number(entry[fields[0]]) || 0;
+        const team = Number(entry[fields[1]]) || 0;
+        const row = document.createElement("li");
+        row.innerHTML =
+          `<span>${escapeHtml(entry.name || "Player")}</span>` +
+          `<span>${solo + team} (${solo} solo · ${team} team)</span>`;
+        list.appendChild(row);
+      });
+      $("leaderboard-status").textContent = data.entries.length
+        ? `Ranked by ${metric}.`
+        : "No Standard match stats have been recorded yet.";
+    } catch (error) {
+      $("leaderboard-status").textContent =
+        error.message || "Could not load leaderboards.";
+    }
   }
 
   function renderCard(c, { playable } = {}) {
@@ -457,10 +602,14 @@
 
   function hostPayload() {
     const count = Number($("match-size").value);
+    const mode = gameMode.value;
     return {
       action: "create",
       name: $("name").value || "Player",
-      vs_bot: count === 1,
+      game_mode: mode,
+      team_mode: mode === "Standard" && standardMode.value === "Teams",
+      team_name: $("team-name").value || "",
+      vs_bot: mode === "Standard" && count === 1,
       player_count: count,
       starting_hp: Number($("setup-hp").value),
       power_points: Number($("setup-pp").value),
@@ -484,21 +633,52 @@
         const label = s.is_bot
           ? `${escapeHtml(s.name || "bot")} (AI)`
           : s.filled
-            ? escapeHtml(s.name)
+            ? `${escapeHtml(s.name)}${s.team_name ? ` (${escapeHtml(s.team_name)})` : ""}`
             : "waiting…";
         li.innerHTML = `<span>Seat ${s.seat + 1}</span><span>${label}</span>`;
         list.appendChild(li);
       });
       const startBtn = $("btn-start-craft");
       startBtn.classList.toggle("hidden", !hostToken);
+      startBtn.dataset.label =
+        state.game_mode === "Survival Draft" ? "Start auction" : "Start Card Lab";
+      $("lobby-mode").textContent = state.team_mode
+        ? `${state.game_mode} · Teams`
+        : state.game_mode;
       if (state.vs_bot) {
         $("lobby-hint").textContent = "Vs bot — press Start Card Lab when ready.";
       } else if (hostToken) {
-        $("lobby-hint").textContent =
-          "Share the room code. When everyone has joined, start Card Lab.";
+        $("lobby-hint").textContent = state.game_mode === "Survival Draft"
+          ? "Share the room code. Start the auction when everyone has joined."
+          : "Share the room code. When everyone has joined, start the match.";
       } else {
-        $("lobby-hint").textContent = "Waiting for host to start Card Lab…";
+        $("lobby-hint").textContent = "Waiting for host to start…";
       }
+      $("lobby-code").dataset.mode = state.game_mode;
+      paintChrome();
+      return;
+    }
+
+    if (state.phase === "auction") {
+      show("auction");
+      const auction = state.auction || {};
+      const card = $("auction-card");
+      card.innerHTML = "";
+      if (auction.card) card.appendChild(renderCard(auction.card));
+      const bidder = state.players[auction.current_bidder];
+      $("auction-status").textContent = auction.is_your_turn
+        ? `Your bid — ${auction.minimum_bid} to ${auction.maximum_bid} Jelly Beans`
+        : `Waiting for ${bidder?.name || "the next player"} to bid or pass`;
+      $("auction-balance").textContent =
+        `Your balance: ${state.players[state.your_seat]?.jelly_beans ?? 0} Jelly Beans` +
+        (auction.high_bidder == null
+          ? " · No bids yet."
+          : ` · High bid: ${auction.high_bid} by ${state.players[auction.high_bidder]?.name || "player"}`);
+      $("auction-controls").classList.toggle("hidden", !auction.is_your_turn);
+      $("auction-bid").min = String(auction.minimum_bid || 1);
+      $("auction-bid").max = String(auction.maximum_bid || 1);
+      $("auction-bid").value = String(auction.minimum_bid || 1);
+      $("auction-log").textContent = (state.log || []).join("\n");
       paintChrome();
       return;
     }
@@ -531,6 +711,10 @@
       $("craft-waiting").textContent = state.vs_bot
         ? "Starting match vs bot…"
         : "Waiting for other players…";
+      $("btn-random-deck").classList.toggle("hidden", !c.can_randomize);
+      $("btn-random-all").classList.toggle("hidden", !state.can_random_all);
+      $("btn-import-deck").classList.toggle("hidden", !state.can_import_deck);
+      $("btn-export-deck").classList.toggle("hidden", !state.can_export_deck);
       syncUniquePicks(c);
       updateSplitPreview();
       const deck = $("craft-deck");
@@ -540,8 +724,38 @@
       return;
     }
 
-    if (state.phase === "play") {
+    if (
+      state.phase === "play" ||
+      state.phase === "floor_clear" ||
+      state.phase === "trade_response"
+    ) {
       show("play");
+      updateMatchTimer();
+      const rolePanel = $("role-reveal");
+      const roleDescriptions = {
+        Rogue: "Deals double damage.",
+        Tank: "Takes half damage.",
+        Assassin: "Starts with double current and max HP.",
+        Mage: "Receives two extra unique-effect cards.",
+      };
+      if (
+        state.game_mode === "Zombie Tower" &&
+        state.players.some((player) => player.character)
+      ) {
+        if (roleRevealCode !== state.code) {
+          roleRevealCode = state.code;
+          $("role-list").innerHTML = state.players
+            .filter((player) => player.character)
+            .map(
+              (player) =>
+                `<li><span>${escapeHtml(player.name)}</span><span>${escapeHtml(player.character)} — ${escapeHtml(roleDescriptions[player.character] || "")}</span></li>`
+            )
+            .join("");
+          rolePanel.classList.remove("hidden");
+        }
+      } else {
+        rolePanel.classList.add("hidden");
+      }
       const hud = $("hud");
       hud.innerHTML = "";
       state.players.forEach((p) => {
@@ -558,6 +772,9 @@
           p.poisoned ? "Poisoned" : "",
           p.reaper_marked ? "Reaper-marked" : "",
           p.vampire_marked ? "Vampire-marked" : "",
+          p.is_zombie ? "Zombie" : "",
+          p.character ? `Role: ${p.character}` : "",
+          p.team_name ? `Team: ${p.team_name}` : "",
         ]
           .filter(Boolean)
           .join(" · ");
@@ -565,8 +782,14 @@
         hud.appendChild(canvas);
       });
       const me = state.your_seat;
-      const myTurn = me === state.active;
-      $("turn-banner").textContent = myTurn
+      const myTurn = me === state.active && state.phase === "play";
+      $("turn-banner").textContent = state.phase === "floor_clear"
+        ? `Floor ${state.zombie_floor} cleared!`
+        : state.phase === "trade_response"
+          ? state.is_trade_recipient
+            ? "Trade offer — choose a card or reject"
+            : `Waiting for ${state.trade_offer?.to_name || "the recipient"} to respond`
+        : myTurn
         ? state.pending_card_id
           ? "Choose a target"
           : `Turn — ${state.players[me]?.name || "you"}`
@@ -602,6 +825,57 @@
         cancel.classList.add("hidden");
         targets.innerHTML = "";
       }
+      const nextFloor = $("btn-next-floor");
+      nextFloor.classList.toggle(
+        "hidden",
+        state.phase !== "floor_clear" || !state.is_host
+      );
+      nextFloor.dataset.label = `Start floor ${state.zombie_floor + 1}`;
+      const surrender = $("btn-surrender");
+      const maySurrender =
+        me === state.active &&
+        (state.phase === "play" || state.phase === "floor_clear") &&
+        !!state.players[me]?.alive;
+      surrender.classList.toggle("hidden", !maySurrender);
+      const tradeControls = $("survival-trade-controls");
+      const tradeResponse = $("survival-trade-response");
+      tradeControls.classList.toggle(
+        "hidden",
+        state.game_mode !== "Survival Draft" ||
+          state.phase !== "play" ||
+          !myTurn
+      );
+      tradeResponse.classList.toggle(
+        "hidden",
+        state.phase !== "trade_response" || !state.is_trade_recipient
+      );
+      if (state.game_mode === "Survival Draft" && myTurn) {
+        $("trade-target").innerHTML = state.players
+          .filter((player) => player.alive && player.seat !== me)
+          .map(
+            (player) =>
+              `<option value="${player.seat}">${escapeHtml(player.name)}</option>`
+          )
+          .join("");
+        $("trade-offered-card").innerHTML = (state.your_hand || [])
+          .map(
+            (card) =>
+              `<option value="${card.id}">${escapeHtml(card.name || "Card")}</option>`
+          )
+          .join("");
+      }
+      if (state.phase === "trade_response" && state.is_trade_recipient) {
+        const offer = state.trade_offer;
+        $("trade-offer-description").textContent =
+          `${offer?.from_name || "A player"} offers ${offer?.card?.name || "a card"}. ` +
+          "Choose one of your cards to offer in exchange.";
+        $("trade-requested-card").innerHTML = (state.your_hand || [])
+          .map(
+            (card) =>
+              `<option value="${card.id}">${escapeHtml(card.name || "Card")}</option>`
+          )
+          .join("");
+      }
       $("play-log").textContent = (state.log || []).join("\n");
       paintChrome();
       return;
@@ -609,9 +883,42 @@
 
     if (state.phase === "game_over") {
       show("over");
-      $("over-title").textContent = state.winner
-        ? `${state.winner} wins!`
-        : "Game over";
+      $("over-title").textContent =
+        state.game_mode === "Zombie Tower" && state.winner === "Zombies"
+          ? "Zombies win!"
+          : state.winner
+            ? `${state.winner} wins!`
+            : "Game over";
+      const elapsed = updateMatchTimer();
+      const result =
+        state.game_mode === "Zombie Tower" && state.winner === "Zombies"
+          ? "The Zombies eliminated all players."
+          : state.winner
+            ? `${state.winner} won the match.`
+            : "No one left standing.";
+      $("over-summary").textContent =
+        `${result} Match time: ${formatElapsed(elapsed)}`;
+      $("over-players").innerHTML = (state.players || [])
+        .map((player) => {
+          const label = player.alive
+            ? `${player.hp}/${player.max_hp} HP`
+            : "OUT";
+          const stats = (state.match_results || []).find(
+            (result) => result.name === player.name
+          );
+          const details = [
+            player.team_name ? `Team: ${player.team_name}` : "",
+            player.character ? `Role: ${player.character}` : "",
+            player.is_zombie ? "Zombie" : "",
+            stats
+              ? `Kills: ${stats.kills} · Damage: ${stats.damage}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return `<li><span>${escapeHtml(player.name)}</span><span>${label}${details ? ` · ${escapeHtml(details)}` : ""}</span></li>`;
+        })
+        .join("");
       $("over-log").textContent = (state.log || []).join("\n");
       if (theme) {
         document.body.style.backgroundColor = state.winner
@@ -630,6 +937,8 @@
     syncDeckLabel();
   };
   $("match-size").onchange = setupRulesText;
+  gameMode.onchange = updateModeOptions;
+  standardMode.onchange = updateModeOptions;
 
   $("btn-host").onclick = () => send(hostPayload());
   $("btn-join").onclick = () => {
@@ -641,6 +950,7 @@
     send({
       action: "join",
       name: $("name").value || "Player",
+      team_name: $("team-name").value || "",
       code,
     });
   };
@@ -685,10 +995,85 @@
     uniquePick = null;
   };
   $("btn-finish-craft").onclick = () => send({ action: "finish_craft" });
+  $("btn-role-continue").onclick = () =>
+    $("role-reveal").classList.add("hidden");
+  $("btn-random-deck").onclick = () => {
+    if (
+      state?.your_deck?.length &&
+      !window.confirm("Replace your current unfinished cards with a random deck?")
+    ) {
+      return;
+    }
+    send({ action: "randomize_deck" });
+  };
+  $("btn-random-all").onclick = () => {
+    if (window.confirm("Replace all decks with random decks and start the match?")) {
+      send({ action: "randomize_all_decks" });
+    }
+  };
+  $("btn-import-deck").onclick = () => $("deck-file").click();
+  $("deck-file").onchange = async () => {
+    const file = $("deck-file").files?.[0];
+    if (!file) return;
+    try {
+      const deck = JSON.parse(await file.text());
+      if (
+        state?.your_deck?.length &&
+        !window.confirm("Replace your current unfinished cards with this deck?")
+      ) {
+        return;
+      }
+      send({ action: "import_deck", deck });
+    } catch (error) {
+      toast(`Deck import failed: ${error.message || "Invalid JSON"}`);
+    } finally {
+      $("deck-file").value = "";
+    }
+  };
+  $("btn-export-deck").onclick = () => send({ action: "export_deck" });
   $("btn-cancel-target").onclick = () => send({ action: "cancel_pending" });
+  $("btn-auction-bid").onclick = () =>
+    send({ action: "survival_bid", amount: Number($("auction-bid").value) });
+  $("btn-auction-pass").onclick = () => send({ action: "survival_pass" });
+  $("btn-next-floor").onclick = () => send({ action: "start_next_floor" });
+  $("btn-surrender").onclick = () => {
+    if (window.confirm("Surrender and leave this match?")) {
+      send({ action: "surrender" });
+    }
+  };
+  $("btn-trade-offer").onclick = () =>
+    send({
+      action: "survival_offer_trade",
+      target: Number($("trade-target").value),
+      card_id: Number($("trade-offered-card").value),
+    });
+  $("btn-trade-accept").onclick = () =>
+    send({
+      action: "survival_respond_trade",
+      accept: true,
+      card_id: Number($("trade-requested-card").value),
+    });
+  $("btn-trade-reject").onclick = () =>
+    send({ action: "survival_respond_trade", accept: false });
 
   $("theme-pick").onchange = () => setTheme("pick", $("theme-pick").value);
   $("btn-theme-random").onclick = () => setTheme("random");
+  $("btn-show-leaderboards").onclick = () => loadLeaderboards("wins");
+  $("btn-leaderboard-back").onclick = () => show("home");
+  document.querySelectorAll("[data-leaderboard-metric]").forEach((button) => {
+    button.onclick = () => loadLeaderboards(button.dataset.leaderboardMetric);
+  });
+  $("btn-new-match").onclick = () => {
+    clearResumeInfo();
+    token = null;
+    hostToken = null;
+    state = null;
+    syncMatchTimer();
+    show("home");
+    paintChrome();
+  };
+
+  setInterval(updateMatchTimer, 1000);
 
   document.querySelectorAll(".art-btn").forEach((btn) => {
     btn.addEventListener("mouseenter", () => paintArtButton(btn));
@@ -709,6 +1094,7 @@
 
   syncDeckLabel();
   loadTheme().catch(() => toast("Could not load theme"));
+  updateModeOptions();
   connect();
   show("home");
 })();

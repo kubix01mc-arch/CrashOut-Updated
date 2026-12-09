@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -10,8 +11,11 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from typing import AsyncIterator
 
+from crash_out_leaderboard import LeaderboardStore
+from crash_out_survival_draft import SurvivalDraftStore
 from server.session import MatchSession
 
 ROOM_TTL_SECONDS = 6 * 60 * 60
@@ -25,6 +29,202 @@ _LOCK_RELEASE_SCRIPT = (
 _local_rooms: dict[str, str] = {}
 _local_versions: dict[str, int] = {}
 _local_locks: dict[str, asyncio.Lock] = {}
+_local_survival_store = SurvivalDraftStore()
+_local_leaderboard_store = LeaderboardStore()
+_BALANCE_CHANGE_SCRIPT = (
+    "local balance = redis.call('GET', KEYS[1]) "
+    "if not balance then balance = tonumber(ARGV[1]) "
+    "else balance = tonumber(balance) end "
+    "local updated = balance + tonumber(ARGV[2]) "
+    "if updated < 0 then return -1 end "
+    "redis.call('SET', KEYS[1], updated) return updated"
+)
+_LEADERBOARD_RECORD_SCRIPT = """
+if not redis.call('SET', KEYS[1], '1', 'NX', 'EX', 315360000) then
+  return 0
+end
+for i = 1, #ARGV, 8 do
+  local player_key = ARGV[i]
+  redis.call('SADD', KEYS[2], player_key)
+  redis.call('HSET', player_key, 'name', ARGV[i + 1])
+  for j = 2, 6, 2 do
+    redis.call('HINCRBY', player_key, ARGV[i + j], tonumber(ARGV[i + j + 1]))
+  end
+end
+return 1
+"""
+_LEADERBOARD_PLAYERS_KEY = "crashout:leaderboard:players"
+
+
+def _leaderboard_player_key(name: str) -> str:
+    name_key = " ".join(name.split()).casefold()
+    if not name_key:
+        raise ValueError("Leaderboard player name cannot be empty.")
+    digest = hashlib.sha256(name_key.encode("utf-8")).hexdigest()
+    return f"crashout:leaderboard:player:{digest}"
+
+
+async def record_leaderboard_match(
+    records: list[dict[str, object]],
+    *,
+    teams: bool,
+    match_id: str,
+) -> None:
+    if not match_id:
+        raise ValueError("Leaderboard match id cannot be empty.")
+    prefix = "team" if teams else "solo"
+    win_field = f"{prefix}_wins"
+    kill_field = f"{prefix}_kills"
+    damage_field = f"{prefix}_damage"
+    grouped: dict[str, tuple[str, bool, int, int]] = {}
+    for record in records:
+        name = " ".join(str(record.get("name") or "").split())[:20]
+        name_key = name.casefold()
+        if not name_key:
+            continue
+        won = bool(record.get("won"))
+        kills = max(0, int(record.get("kills") or 0))
+        damage = max(0, int(record.get("damage") or 0))
+        previous = grouped.get(name_key)
+        if previous is None:
+            grouped[name_key] = (name, won, kills, damage)
+        else:
+            grouped[name_key] = (
+                name,
+                previous[1] or won,
+                previous[2] + kills,
+                previous[3] + damage,
+            )
+    if not grouped:
+        return
+
+    if _redis_credentials() is None:
+        await asyncio.to_thread(
+            _local_leaderboard_store.record_match,
+            [
+                (name, won, kills, damage)
+                for name, won, kills, damage in grouped.values()
+            ],
+            teams=teams,
+            match_id=match_id,
+        )
+        return
+
+    match_digest = hashlib.sha256(match_id.encode("utf-8")).hexdigest()
+    arguments: list[object] = []
+    for name_key, (name, won, kills, damage) in grouped.items():
+        arguments.extend(
+            (
+                _leaderboard_player_key(name),
+                name,
+                win_field,
+                int(won),
+                kill_field,
+                kills,
+                damage_field,
+                damage,
+            )
+        )
+    await _redis_command(
+        "EVAL",
+        _LEADERBOARD_RECORD_SCRIPT,
+        2,
+        f"crashout:leaderboard:match:{match_digest}",
+        _LEADERBOARD_PLAYERS_KEY,
+        *arguments,
+    )
+
+
+async def get_leaderboard_entries(metric: str) -> list[dict[str, object]]:
+    metric_fields = {
+        "wins": ("solo_wins", "team_wins"),
+        "kills": ("solo_kills", "team_kills"),
+        "damage": ("solo_damage", "team_damage"),
+    }
+    if metric not in metric_fields:
+        raise ValueError(f"Unknown leaderboard metric: {metric}")
+    if _redis_credentials() is None:
+        entries = await asyncio.to_thread(_local_leaderboard_store.entries, metric)
+        return [asdict(entry) for entry in entries]
+
+    player_keys = await _redis_command("SMEMBERS", _LEADERBOARD_PLAYERS_KEY)
+    if not isinstance(player_keys, list):
+        raise RuntimeError("Shared leaderboard storage returned invalid player data.")
+    entries: list[dict[str, object]] = []
+    for player_key in player_keys:
+        if not isinstance(player_key, str):
+            raise RuntimeError("Shared leaderboard storage returned an invalid player key.")
+        values = await _redis_command("HGETALL", player_key)
+        if not isinstance(values, list) or len(values) % 2:
+            raise RuntimeError("Shared leaderboard storage returned invalid player stats.")
+        row = dict(zip(values[::2], values[1::2]))
+        entry: dict[str, object] = {
+            "name": str(row.get("name") or ""),
+            "solo_wins": int(row.get("solo_wins") or 0),
+            "team_wins": int(row.get("team_wins") or 0),
+            "solo_kills": int(row.get("solo_kills") or 0),
+            "team_kills": int(row.get("team_kills") or 0),
+            "solo_damage": int(row.get("solo_damage") or 0),
+            "team_damage": int(row.get("team_damage") or 0),
+        }
+        entries.append(entry)
+    solo_field, team_field = metric_fields[metric]
+    entries.sort(
+        key=lambda entry: (
+            -int(entry[solo_field]) - int(entry[team_field]),
+            str(entry["name"]).casefold(),
+        )
+    )
+    return entries
+
+
+def _player_balance_key(name: str) -> str:
+    name_key = " ".join(name.split()).casefold()
+    if not name_key:
+        raise ValueError("Player name cannot be empty.")
+    digest = hashlib.sha256(name_key.encode("utf-8")).hexdigest()
+    return f"crashout:balance:{digest}"
+
+
+async def get_player_balance(name: str, initial_balance: int = 500) -> int:
+    if initial_balance < 0:
+        raise ValueError("Initial balance cannot be negative.")
+    key = _player_balance_key(name)
+    if _redis_credentials() is None:
+        return await asyncio.to_thread(
+            _local_survival_store.get_or_create_balance,
+            name,
+            initial_balance,
+        )
+    await _redis_command("SET", key, initial_balance, "NX")
+    balance = await _redis_command("GET", key)
+    if balance is None:
+        raise RuntimeError("Could not load the player's Jelly Bean balance.")
+    return int(balance)
+
+
+async def adjust_player_balance(name: str, change: int, initial_balance: int = 500) -> int:
+    if initial_balance < 0:
+        raise ValueError("Initial balance cannot be negative.")
+    key = _player_balance_key(name)
+    if _redis_credentials() is None:
+        return await asyncio.to_thread(
+            _local_survival_store.adjust_balance,
+            name,
+            change,
+            initial_balance,
+        )
+    result = await _redis_command(
+        "EVAL",
+        _BALANCE_CHANGE_SCRIPT,
+        1,
+        key,
+        initial_balance,
+        change,
+    )
+    if result == -1:
+        raise ValueError("Balance cannot be negative.")
+    return int(result)
 
 
 def _redis_credentials() -> tuple[str, str] | None:

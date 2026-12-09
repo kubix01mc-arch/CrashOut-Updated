@@ -74,6 +74,13 @@ h1 {
   margin: 10px 0;
   flex-wrap: wrap;
 }
+#craft-tools {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
 .form-label {
   min-width: 11rem;
   color: var(--text);
@@ -158,6 +165,27 @@ input.code {
   padding: 12px 14px;
   margin: 8px 0;
   background: var(--panel);
+}
+.leaderboard-metrics {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0;
+}
+.leaderboard-list {
+  max-width: 640px;
+  margin: 12px auto;
+  padding-left: 3rem;
+}
+.leaderboard-list li {
+  padding: 10px 12px;
+  border-bottom: 2px solid var(--line);
+  color: var(--title);
+}
+.leaderboard-list li span {
+  display: inline-block;
+  min-width: 45%;
   border: 3px solid var(--line);
   display: flex;
   justify-content: space-between;

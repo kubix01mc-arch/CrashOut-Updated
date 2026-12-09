@@ -11,8 +11,8 @@ class ZombiesModeTests(unittest.TestCase):
         self.players = [
             rules.Player("Player 1", 500, 1000),
             rules.Player("Player 2", 500, 1000),
-            rules.Player("Zombie 1", 500, 500),
-            rules.Player("Zombie 2", 500, 500),
+            rules.Player("Zombie 1", 500, 500, is_keis=True),
+            rules.Player("Zombie 2", 500, 500, is_keis=True),
         ]
         self.app = SimpleNamespace(
             game_mode=ui.ZOMBIES_MODE,
@@ -80,7 +80,6 @@ class ZombiesModeTests(unittest.TestCase):
             active=0,
             players=self.players,
             _zombie_round_acted=set(),
-            _party_duel_active=False,
             _match_winner_name=Mock(return_value=None),
             _zombie_wave_is_cleared=Mock(return_value=True),
             _zombie_wave=1,
@@ -92,7 +91,7 @@ class ZombiesModeTests(unittest.TestCase):
         ui.CrashOutApp.after_resolve(app)
 
         self.assertTrue(app._zombie_wave_waiting)
-        app.show_play.assert_called_once_with("Wave 1 cleared!")
+        app.show_play.assert_called_once_with("Floor 1 cleared!")
         app.advance_turn.assert_not_called()
 
     def test_turn_loop_stays_paused_while_waiting_for_next_wave(self) -> None:
@@ -105,7 +104,7 @@ class ZombiesModeTests(unittest.TestCase):
 
         ui.CrashOutApp.advance_turn(app)
 
-        app.show_play.assert_called_once_with("Wave 2 cleared!")
+        app.show_play.assert_called_once_with("Floor 2 cleared!")
 
     def test_zombies_win_when_all_players_are_eliminated(self) -> None:
         self.players[0].hp = 0
@@ -124,6 +123,7 @@ class ZombiesModeTests(unittest.TestCase):
 
         zombie = self.players[-1]
         self.assertEqual(zombie.name, "Zombie 1")
+        self.assertTrue(zombie.is_keis)
         self.assertEqual(zombie.hp, 500)
         self.assertEqual(zombie.max_hp, 500)
         self.assertEqual(self.app._zombie_indices, {2, 3, 4})
@@ -134,6 +134,84 @@ class ZombiesModeTests(unittest.TestCase):
         self.assertEqual(next_zombie.hp, 550)
         self.assertEqual(next_zombie.max_hp, 550)
         self.assertEqual(self.app._zombie_indices, {2, 3, 4, 5})
+
+    def test_jupiter_roles_are_unique_before_repeating(self) -> None:
+        players = [rules.Player(f"Player {i}", 500, 1000) for i in range(5)]
+        app = SimpleNamespace(
+            players=players,
+            _zombie_human_count=5,
+            append_log=Mock(),
+            _add_kreekcraft_bonus_cards=Mock(),
+        )
+        first_roles = list(rules.JUPITER_CHARACTERS)
+
+        with patch.object(
+            ui.random,
+            "sample",
+            side_effect=[first_roles, [rules.OALGO_CHARACTER]],
+        ):
+            ui.CrashOutApp._assign_jupiter_characters(app)
+
+        self.assertEqual(
+            [player.character for player in players],
+            first_roles + [rules.OALGO_CHARACTER],
+        )
+        self.assertEqual(players[2].hp, 1000)
+        self.assertEqual(players[2].max_hp, 2000)
+        app._add_kreekcraft_bonus_cards.assert_called_once_with(players[3])
+
+    def test_kreekcraft_gets_two_extra_distinct_unique_cards(self) -> None:
+        player = rules.Player(
+            "Player 1",
+            500,
+            1000,
+            hand=[
+                rules.Card(id=9, name="Heavy Hit", damage=50, heal=50, heavy_hit=True)
+            ],
+        )
+        app = SimpleNamespace(
+            settings=rules.MatchSettings(1, 500, 100),
+            append_log=Mock(),
+        )
+        app._make_random_crafted_deck = lambda *args, **kwargs: (
+            ui.CrashOutApp._make_random_crafted_deck(app, *args, **kwargs)
+        )
+
+        ui.CrashOutApp._add_kreekcraft_bonus_cards(app, player)
+
+        bonus_cards = player.hand[1:]
+        self.assertEqual(len(bonus_cards), 2)
+        self.assertEqual([card.id for card in bonus_cards], [10, 11])
+        self.assertTrue(
+            all(
+                any(getattr(card, field) for field in rules.UNIQUE_CARD_FIELDS)
+                for card in bonus_cards
+            )
+        )
+        bonus_fields = [
+            field
+            for card in bonus_cards
+            for field in rules.UNIQUE_CARD_FIELDS
+            if getattr(card, field)
+        ]
+        self.assertEqual(len(bonus_fields), 2)
+        self.assertNotIn("heavy_hit", bonus_fields)
+
+    def test_caseoh_deals_double_damage_and_oalgo_takes_half(self) -> None:
+        caseoh = rules.Player("Rogue", 500, 1000)
+        caseoh.character = rules.CASEOH_CHARACTER
+        target = rules.Player("Target", 1000, 1000)
+        strike = rules.Card(id=1, name="Strike", damage=80, heal=0)
+
+        rules.resolve_card(strike, [caseoh, target], 0, 1)
+
+        self.assertEqual(target.hp, 840)
+
+        oalgo = rules.Player("Tank", 1000, 1000)
+        oalgo.character = rules.OALGO_CHARACTER
+        rules.apply_damage(oalgo, 81)
+
+        self.assertEqual(oalgo.hp, 959)
 
     def test_starting_next_wave_replaces_horde_with_wave_sized_group(self) -> None:
         self.app._zombies_spawned = 1
@@ -148,6 +226,9 @@ class ZombiesModeTests(unittest.TestCase):
         self.app._zombie_round_acted = {0, 1}
         self.app.advance_turn = Mock()
         self.app._spawn_zombie = lambda: ui.CrashOutApp._spawn_zombie(self.app)
+        self.app._apply_jupiter_wave_bonus = lambda: (
+            ui.CrashOutApp._apply_jupiter_wave_bonus(self.app)
+        )
 
         ui.CrashOutApp._start_next_zombie_wave(self.app)
 
@@ -155,6 +236,8 @@ class ZombiesModeTests(unittest.TestCase):
         self.assertEqual(self.app._zombies_spawned, 3)
         self.assertEqual(len(self.players), 4)
         self.assertEqual(self.players[-1].hp, 550)
+        self.assertEqual(self.players[0].hp, 600)
+        self.assertEqual(self.players[0].max_hp, 1050)
         self.assertEqual(self.app._zombie_indices, {2, 3})
         self.assertEqual(len(self.app._hud_chips), 2)
         for chip in old_zombie_chips:
@@ -169,6 +252,8 @@ class ZombiesModeTests(unittest.TestCase):
         self.assertEqual(self.app._zombie_wave, 3)
         self.assertEqual(len(self.players), 5)
         self.assertEqual(len(self.app._zombie_indices), 3)
+        self.assertEqual(self.players[0].hp, 700)
+        self.assertEqual(self.players[0].max_hp, 1100)
 
     def test_wave_does_not_start_automatically_after_a_round(self) -> None:
         app = SimpleNamespace(
@@ -180,7 +265,6 @@ class ZombiesModeTests(unittest.TestCase):
             _zombie_round_acted=set(),
             _run_zombie_round=Mock(),
             _next_turn_index=Mock(return_value=None),
-            _party_duel_active=False,
             show_game_over=Mock(),
         )
 
@@ -205,9 +289,11 @@ class ZombiesModeTests(unittest.TestCase):
         mode_var.get.return_value = "1 — vs bot"
         app = SimpleNamespace(
             game_mode_var=SimpleNamespace(get=lambda: ui.ZOMBIES_MODE),
+            standard_mode_var=SimpleNamespace(get=lambda: "Solo"),
+            _standard_mode_label=Mock(),
+            _standard_mode_picker=Mock(),
             _player_count_picker=Mock(),
             mode_var=mode_var,
-            _party_setup_widgets=[],
             _set_menu_text=Mock(),
             _setup_rules_label=None,
             deck_size_var=SimpleNamespace(get=lambda: 10),
@@ -221,6 +307,7 @@ class ZombiesModeTests(unittest.TestCase):
             "1 player",
         )
         mode_var.set.assert_called_once_with("1 player")
+
     def test_zombies_setup_no_longer_requires_a_spawn_interval(self) -> None:
         app = SimpleNamespace(
             game_mode_var=SimpleNamespace(get=lambda: ui.ZOMBIES_MODE),
@@ -247,6 +334,7 @@ class ZombiesModeTests(unittest.TestCase):
             _spawn_zombie=Mock(),
             _update_match_timer=Mock(),
             game_mode=ui.ZOMBIES_MODE,
+            team_mode=False,
             after=Mock(),
         )
 
@@ -263,6 +351,7 @@ class ZombiesModeTests(unittest.TestCase):
         app = SimpleNamespace(
             settings=rules.MatchSettings(1, 500, 100, 10),
             game_mode=ui.ZOMBIES_MODE,
+            team_mode=False,
             players=[],
             _cheat_saved_hands={},
             all_player_decks=[deck],
@@ -285,6 +374,8 @@ class ZombiesModeTests(unittest.TestCase):
             _game_log=[],
             _match_started_at=None,
             _spawn_zombie=Mock(),
+            _assign_jupiter_characters=Mock(),
+            _show_jupiter_role_reveal=Mock(),
             _stop_match_timer=Mock(),
             _start_player_roll=Mock(),
         )
@@ -306,7 +397,26 @@ class ZombiesModeTests(unittest.TestCase):
         self.assertEqual(app.players, [survivor])
         self.assertEqual(app._zombie_human_count, 1)
         self.assertEqual(app._zombie_wave, 1)
-        app._spawn_zombie.assert_called_once_with()
+        app._assign_jupiter_characters.assert_called_once_with()
+        app._show_jupiter_role_reveal.assert_called_once_with()
+        app._spawn_zombie.assert_not_called()
+        app._start_player_roll.assert_not_called()
+        self.assertIsNone(app._match_started_at)
+
+    def test_jupiter_launch_spawns_keis_before_starting_player_roll(self) -> None:
+        calls: list[str] = []
+        app = SimpleNamespace(
+            active=2,
+            _spawn_zombie=Mock(side_effect=lambda: calls.append("keis")),
+            _start_player_roll=Mock(side_effect=lambda _index: calls.append("roll")),
+        )
+
+        with patch.object(ui.time, "monotonic", return_value=123.0):
+            ui.CrashOutApp._begin_jupiter_incident(app)
+
+        self.assertEqual(calls, ["keis", "roll"])
+        self.assertEqual(app._match_started_at, 123.0)
+        app._start_player_roll.assert_called_once_with(2)
 
 
 if __name__ == "__main__":

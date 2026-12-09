@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -39,6 +40,7 @@ except ImportError:
 
 from CrashOut_Resources import (
     BOT_NAME,
+    CASEOH_CHARACTER,
     DEFAULT_POWER_POINTS,
     DEFAULT_STARTING_HP,
     DECK_SIZE,
@@ -47,14 +49,19 @@ from CrashOut_Resources import (
     FIFTH_CARD_HEAL,
     HP_MAX,
     HP_MIN,
+    JUPITER_CHARACTERS,
+    KREEKCRAFT_CHARACTER,
     MatchSettings,
     MAX_UNIQUE_CARDS_IN_DECK,
+    OALGO_CHARACTER,
     PLAYER_COUNT_MAX,
     PP_MAX,
     PP_MIN,
-    STEAL_PP_COST,
+    SPEED_CHARACTER,
     TURN_DELAY_MS,
+    UNIQUE_CARD_FIELDS,
     apply_damage,
+    apply_heal,
     ActiveBorrow,
     Card,
     Player,
@@ -62,7 +69,6 @@ from CrashOut_Resources import (
     archetype_taken,
     bot_choose_play,
     build_deck_export,
-    card_archetype,
     can_add_heavy_hit_card,
     can_add_poison_card,
     can_add_shield_card,
@@ -83,6 +89,7 @@ from CrashOut_Resources import (
     effective_card_stats,
     load_deck_file,
     make_bot_deck,
+    make_random_crafted_deck,
     make_mercy_card,
     make_players_from_mixed_decks,
     make_solo_players,
@@ -103,6 +110,7 @@ from CrashOut_Resources import (
     validate_deck_export,
 )
 from crash_out_themes import (
+    CONFIG_DIR,
     active_theme,
     apply_theme_by_name,
     randomize_theme,
@@ -113,19 +121,7 @@ from crash_out_themes import (
 )
 from crash_out_leaderboard import LeaderboardStore
 from crash_out_pixel_bg import generate_theme_wallpaper
-from crash_out_party import (
-    BOARD_HEIGHT,
-    BOARD_WIDTH,
-    TETROMINOES,
-    apply_placement,
-    clear_completed_rows,
-    conflict_groups,
-    legal_positions,
-    place_piece,
-    rank_points,
-    rotations,
-    starting_tiles,
-)
+from crash_out_survival_draft import SurvivalDraftStore
 from crash_out_sfx import (
     SFX_CARD_PICK,
     SFX_CRAFT,
@@ -164,11 +160,19 @@ PLAYER_ROLL_DURATION_MS = 3000
 PLAYER_ROLL_REVEAL_MS = 2000
 PLAYER_ROLL_MAX_STEPS = 30
 BOT_ICON_PATH = PROJECT_ROOT / "assets" / "bot_icon.png"
-ZOMBIES_MODE = "Zombies"
+VERCEL_MULTIPLAYER_URL = "https://test-mnh8esxt6-kubix01mc-archs-projects.vercel.app"
+ZOMBIES_MODE = "Zombie Tower"
+SURVIVAL_DRAFT_MODE = "Survival Draft"
 ZOMBIE_BASE_HEALTH = 500
 ZOMBIE_HEALTH_PER_WAVE = 50
 ZOMBIE_BASE_ATTACK_DAMAGE = 50
 ZOMBIE_DAMAGE_PER_WAVE = 10
+JUPITER_ROLE_PERKS = {
+    CASEOH_CHARACTER: "Deals 2x damage",
+    OALGO_CHARACTER: "Takes half damage (2x defence)",
+    SPEED_CHARACTER: "Starts with 2x HP",
+    KREEKCRAFT_CHARACTER: "Gets 2 extra unique cards",
+}
 STATUS_ICON_FILES = {
     "stunned": "stunned.png",
     "smoke": "smoke.png",
@@ -1431,7 +1435,7 @@ class RoundedTargetButton(tk.Canvas):
     def _player_number(player: Player) -> str:
         if player.name.startswith("player-"):
             return player.name.split("-", 1)[1]
-        if player.name.startswith("Zombie "):
+        if getattr(player, "is_keis", False):
             return player.name.split(" ", 1)[1]
         letters = "".join(character for character in player.name if character.isalpha())
         return letters[:2].upper() or player.name
@@ -1472,7 +1476,7 @@ class RoundedTargetButton(tk.Canvas):
                 self.create_image(cx, cy, image=photo)
                 return
         number = self._player_number(self.player)
-        self.create_text(
+        number_item = self.create_text(
             cx,
             cy,
             text=number,
@@ -1480,6 +1484,17 @@ class RoundedTargetButton(tk.Canvas):
             font=(_font_family(), _mc_font_size(max(10, self._size // 6)), "bold"),
             justify="center",
         )
+        if getattr(self.player, "is_keis", False):
+            number_bounds = self.bbox(number_item)
+            if number_bounds is not None:
+                key_size = max(8, int(self._size * 0.12))
+                _draw_key_symbol(
+                    self,
+                    number_bounds[0] - key_size - 4,
+                    cy,
+                    accent,
+                    key_size,
+                )
 
     def _draw(self, hover: bool = False) -> None:
         self.delete("all")
@@ -1575,6 +1590,14 @@ def _hud_chip_size(
     char_w = max(8, int(round(9.5 * factor)))
     width = max(int(round(HUD_CHIP_W * factor)), len(hp_text) * char_w + 28)
     height = max(int(round(HUD_CHIP_H * factor)), int(round(64 * factor)))
+    if getattr(player, "character", None):
+        height = max(height, int(round(90 * factor)))
+    jelly_beans = getattr(player, "jelly_beans", None)
+    if jelly_beans is not None:
+        width = max(
+            width,
+            len(f"JELLY BEANS: {jelly_beans}") * char_w + 28,
+        )
     statuses = _player_statuses(player)
     if statuses:
         height = max(height, int(round(80 * factor)))
@@ -1911,6 +1934,47 @@ class UniquePickCard(tk.Canvas):
         self._draw(hover=False)
 
 
+def _draw_key_symbol(
+    canvas: tk.Canvas, center_x: int, center_y: int, color: str, size: int
+) -> None:
+    radius = max(3, size // 3)
+    line_width = max(2, size // 5)
+    shaft_end = center_x + size
+    canvas.create_oval(
+        center_x - radius,
+        center_y - radius,
+        center_x + radius,
+        center_y + radius,
+        outline=color,
+        width=line_width,
+    )
+    canvas.create_line(
+        center_x + radius - 1,
+        center_y,
+        shaft_end,
+        center_y,
+        fill=color,
+        width=line_width,
+    )
+    tooth_x = center_x + size // 2
+    canvas.create_line(
+        tooth_x,
+        center_y,
+        tooth_x,
+        center_y + radius,
+        fill=color,
+        width=line_width,
+    )
+    canvas.create_line(
+        shaft_end,
+        center_y,
+        shaft_end,
+        center_y + radius,
+        fill=color,
+        width=line_width,
+    )
+
+
 class PixelHudChip(tk.Canvas):
     """Pixel-art HP chip; the active player's panel is the turn indicator."""
 
@@ -1963,9 +2027,22 @@ class PixelHudChip(tk.Canvas):
         name_size = _mc_font_size(max(14, h // 7))
         hp_size = _mc_font_size(max(10, h // 7))
         status_size = _mc_font_size(max(9, h // 10))
-        name_y = int(h * (0.36 if self.team_name is not None else 0.28))
-        hp_y = int(h * 0.58)
-        status_y = int(h * 0.78)
+        character = getattr(self.player, "character", None)
+        jelly_beans = getattr(self.player, "jelly_beans", None)
+        if character is not None:
+            name_y = int(h * 0.23)
+            character_y = int(h * 0.43)
+            hp_y = int(h * 0.63)
+            status_y = int(h * 0.84)
+        elif jelly_beans is not None:
+            name_y = int(h * 0.22)
+            hp_y = int(h * 0.43)
+            character_y = int(h * 0.63)
+            status_y = int(h * 0.83)
+        else:
+            name_y = int(h * (0.36 if self.team_name is not None else 0.28))
+            hp_y = int(h * 0.58)
+            status_y = int(h * 0.78)
         if self.team_name is not None:
             self.create_text(
                 cx,
@@ -1976,7 +2053,7 @@ class PixelHudChip(tk.Canvas):
                 width=w - 24,
                 justify="center",
             )
-        self.create_text(
+        name_item = self.create_text(
             cx,
             name_y,
             text=name,
@@ -1984,6 +2061,32 @@ class PixelHudChip(tk.Canvas):
             font=(_font_family(), name_size, "bold" if self.is_active else "normal"),
             justify="center",
         )
+        if getattr(self.player, "is_keis", False):
+            name_bounds = self.bbox(name_item)
+            if name_bounds is not None:
+                key_size = max(10, scale * 3)
+                _draw_key_symbol(
+                    self,
+                    name_bounds[0] - key_size - 6,
+                    name_y,
+                    accent,
+                    key_size,
+                )
+        if character is not None:
+            character_label = {
+                CASEOH_CHARACTER: "ROGUE: 2X DAMAGE",
+                OALGO_CHARACTER: "TANK: HALF DAMAGE",
+                SPEED_CHARACTER: "ASSASSIN: 2X HP",
+                KREEKCRAFT_CHARACTER: "MAGE: +2 UNIQUE",
+            }.get(character, character.upper())
+            self.create_text(
+                cx,
+                character_y,
+                text=character_label,
+                fill=text_color,
+                font=(_font_family(), status_size, "bold"),
+                justify="center",
+            )
         hp_text = (
             "∞ HP"
             if self.player.alive and self.player.cheats_enabled
@@ -1999,6 +2102,15 @@ class PixelHudChip(tk.Canvas):
             font=(_font_family(), hp_size, "bold"),
             justify="center",
         )
+        if jelly_beans is not None:
+            self.create_text(
+                cx,
+                character_y,
+                text=f"JELLY BEANS: {jelly_beans}",
+                fill=text_color,
+                font=(_font_family(), status_size, "bold"),
+                justify="center",
+            )
         statuses = _player_statuses(self.player)
         if statuses:
             status_widths = [
@@ -2069,6 +2181,7 @@ class CrashOutApp(tk.Tk):
         self._game_over_winner: str | None = None
         self._death_causes: dict[int, str] = {}
         self._leaderboard_store = LeaderboardStore()
+        self._survival_store = SurvivalDraftStore(CONFIG_DIR / "survival_draft.sqlite3")
         self._leaderboard_metric = "wins"
         self._match_kills: list[int] = []
         self._match_damage: list[int] = []
@@ -2081,6 +2194,8 @@ class CrashOutApp(tk.Tk):
         self.players: list[Player] = []
         self._cheat_saved_hands: dict[int, list[Card]] = {}
         self.game_mode = "Standard"
+        self.team_mode = False
+        self.standard_mode_var: tk.StringVar
         self.crafted: list[Card] = []
         self.all_player_decks: list[list[Card]] = []
         self._randomized_bot_deck: list[Card] | None = None
@@ -2088,6 +2203,18 @@ class CrashOutApp(tk.Tk):
         self.team_assignments: list[str] = []
         self.team_display_names: dict[str, str] = {}
         self._team_last_active: dict[str, int] = {}
+        self._survival_balances: dict[str, int] = {}
+        self._survival_offer_card: Card | None = None
+        self._survival_high_bid = 0
+        self._survival_high_bidder: int | None = None
+        self._survival_bid_candidates: set[int] = set()
+        self._survival_passed: set[int] = set()
+        self._survival_last_bidder = -1
+        self._survival_current_bidder: int | None = None
+        self._survival_cards_to_buy = 0
+        self._survival_kill_awarded: set[int] = set()
+        self._survival_match_awarded = False
+        self._survival_trade_offer: tuple[int, int, int, int] | None = None
         self.crafting_player = 1
         self.craft_slot = 1
         self.active = 0
@@ -2139,25 +2266,6 @@ class CrashOutApp(tk.Tk):
         self._bg_photo: tk.PhotoImage | None = None
         self._bg_tint: str | None = None
         self._widget_bg_photos: dict[int, tk.PhotoImage] = {}
-        self._party_board: dict[tuple[int, int], int] = {}
-        self._party_racers: list[Player] = []
-        self._party_claims: list[int] = []
-        self._party_progress: list[int] = []
-        self._party_finish_round: list[int | None] = []
-        self._party_blocked: set[int] = set()
-        self._party_round = 0
-        self._party_placements: dict[int, set[tuple[int, int]]] = {}
-        self._party_conflicts: list[tuple[tuple[int, ...], set[tuple[int, int]]]] = []
-        self._party_conflict_players: list[int] = []
-        self._party_conflict_cells: set[tuple[int, int]] = set()
-        self._party_duel_players: list[Player] = []
-        self._party_duel_global_indices: list[int] = []
-        self._party_duel_winner: int | None = None
-        self._party_duel_active = False
-        self._party_duel_turn = 0
-        self._party_duel_turns = 0
-        self._party_canvas: tk.Canvas | None = None
-        self._party_preview: set[tuple[int, int]] = set()
         self._ui_fill = False
         self._ui_front_wallpaper = False
         self._last_container_size = (0, 0)
@@ -2326,6 +2434,7 @@ class CrashOutApp(tk.Tk):
         self.players = []
         self._cheat_saved_hands.clear()
         self.game_mode = "Standard"
+        self.team_mode = False
         self.crafted = []
         self.all_player_decks = []
         self._randomized_bot_deck = None
@@ -2356,25 +2465,6 @@ class CrashOutApp(tk.Tk):
         self._zombie_wave_waiting = False
         self._zombie_round_acted = set()
         self._stop_match_timer()
-        self._party_board = {}
-        self._party_racers = []
-        self._party_claims = []
-        self._party_progress = []
-        self._party_finish_round = []
-        self._party_blocked = set()
-        self._party_round = 0
-        self._party_placements = {}
-        self._party_conflicts = []
-        self._party_conflict_players = []
-        self._party_conflict_cells = set()
-        self._party_duel_players = []
-        self._party_duel_global_indices = []
-        self._party_duel_winner = None
-        self._party_duel_active = False
-        self._party_duel_turn = 0
-        self._party_duel_turns = 0
-        self._party_canvas = None
-        self._party_preview = set()
         stop_bgm()
         self.show_main_menu()
 
@@ -2551,12 +2641,13 @@ class CrashOutApp(tk.Tk):
             name=f"Zombie {self._zombies_spawned}",
             hp=health,
             max_hp=health,
+            is_keis=True,
         )
         zombie_idx = len(self.players)
         self.players.append(zombie)
         self._zombie_indices.add(zombie_idx)
         self.append_log(
-            f"{zombie.name} joins wave {self._zombie_wave} with {health} HP."
+            f"{zombie.name} joins floor {self._zombie_wave} with {health} HP."
         )
 
         hud_bar = self._hud_bar
@@ -2570,6 +2661,411 @@ class CrashOutApp(tk.Tk):
             chip.pack(side="left", padx=6)
             self._hud_chips.append(chip)
 
+    def _assign_jupiter_characters(self) -> None:
+        roles: list[str] = []
+        while len(roles) < self._zombie_human_count:
+            roles.extend(
+                random.sample(JUPITER_CHARACTERS, len(JUPITER_CHARACTERS))
+            )
+
+        for player, character in zip(
+            self.players[: self._zombie_human_count], roles
+        ):
+            player.character = character
+            self.append_log(f"{player.name} is {character}.")
+            if character == SPEED_CHARACTER:
+                player.hp *= 2
+                player.max_hp *= 2
+                self.append_log(f"{player.name} gets 2x HP.")
+            elif character == KREEKCRAFT_CHARACTER:
+                self._add_kreekcraft_bonus_cards(player)
+            elif character == CASEOH_CHARACTER:
+                self.append_log(f"{player.name} gets 2x damage.")
+            elif character == OALGO_CHARACTER:
+                self.append_log(f"{player.name} takes half damage.")
+
+    def _add_kreekcraft_bonus_cards(self, player: Player) -> None:
+        assert self.settings is not None
+        existing_specials = {
+            field
+            for field in UNIQUE_CARD_FIELDS
+            if any(getattr(card, field) for card in player.hand)
+        }
+        bonus_cards = self._make_random_crafted_deck(
+            self.settings.power_points,
+            vs_bot=self.settings.vs_bot,
+            deck_size=3,
+            excluded_specials=existing_specials,
+        )
+        if len(bonus_cards) != 2:
+            raise RuntimeError("Mage bonus generation must create two cards.")
+        next_card_id = max((card.id for card in player.hand), default=0) + 1
+        for offset, card in enumerate(bonus_cards):
+            card.id = next_card_id + offset
+            player.hand.append(card)
+        self.append_log(f"{player.name} gets 2 extra unique cards.")
+
+    def _apply_jupiter_wave_bonus(self) -> None:
+        for player in self.players[: self._zombie_human_count]:
+            if not player.alive:
+                continue
+            player.max_hp += 50
+            self.append_log(f"{player.name}'s max HP increases by 50.")
+            for line in apply_heal(player, 100):
+                self.append_log("  " + line)
+
+    def _show_jupiter_role_reveal(self) -> None:
+        self._screen = "jupiter_roles"
+        self.clear()
+        theme = _theme()
+        center = self._open_menu_panel(theme.screen_bg)
+        self._menu_text(
+            center,
+            "ZOMBIE TOWER",
+            theme.screen_bg,
+            fg=theme.title_fg,
+            size=30,
+            bold=True,
+        )
+        self._menu_text(
+            center,
+            "Crew assignments — review everyone's role and ability before launch.",
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=15,
+            wraplength=680,
+            pady=(8, 14),
+        )
+
+        list_frame = tk.Frame(center, bg=theme.panel_bg)
+        list_frame.pack(fill="both", expand=True, padx=8)
+        roster_canvas = tk.Canvas(
+            list_frame,
+            width=700,
+            height=330,
+            bg=theme.panel_bg,
+            highlightthickness=0,
+            bd=0,
+        )
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient="vertical", command=roster_canvas.yview
+        )
+        roster_canvas.configure(yscrollcommand=scrollbar.set)
+        roster_canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        roster = tk.Frame(roster_canvas, bg=theme.panel_bg)
+        roster_window = roster_canvas.create_window(
+            (0, 0), window=roster, anchor="nw"
+        )
+
+        def resize_roster(_event: tk.Event) -> None:
+            roster_canvas.configure(scrollregion=roster_canvas.bbox("all"))
+
+        def resize_roster_width(event: tk.Event) -> None:
+            roster_canvas.itemconfigure(roster_window, width=event.width)
+
+        roster.bind("<Configure>", resize_roster)
+        roster_canvas.bind("<Configure>", resize_roster_width)
+        for player in self.players[: self._zombie_human_count]:
+            role = player.character or "Unassigned"
+            row = tk.Frame(
+                roster,
+                bg=theme.panel_bg,
+                highlightbackground=theme.panel_border,
+                highlightthickness=1,
+                padx=10,
+                pady=8,
+            )
+            row.pack(fill="x", padx=4, pady=3)
+            tk.Label(
+                row,
+                text=player.name,
+                width=18,
+                anchor="w",
+                bg=theme.panel_bg,
+                fg=theme.body_fg,
+                font=(_font_family(), 13, "bold"),
+            ).pack(side="left", padx=(0, 8))
+            tk.Label(
+                row,
+                text=role.upper(),
+                width=14,
+                anchor="w",
+                bg=theme.panel_bg,
+                fg=theme.title_fg,
+                font=(_font_family(), 12, "bold"),
+            ).pack(side="left", padx=(0, 8))
+            tk.Label(
+                row,
+                text=JUPITER_ROLE_PERKS.get(role, "No role ability"),
+                anchor="w",
+                bg=theme.panel_bg,
+                fg=theme.body_fg,
+                font=(_font_family(), 12),
+            ).pack(side="left", fill="x", expand=True)
+
+        ThemedArtButton(
+            center,
+            text="Enter Zombie Tower",
+            width=260,
+            height=50,
+            palette="selected",
+            text_scale=0.5,
+            command=self._show_jupiter_travel_animation,
+        ).pack(pady=(14, 4))
+
+    def _show_jupiter_travel_animation(self) -> None:
+        self._screen = "jupiter_animation"
+        self.clear()
+        title = ttk.Label(
+            self._ui,
+            text="ENTERING ZOMBIE TOWER",
+            style="Title.TLabel",
+        )
+        title.pack(pady=(14, 4))
+        canvas = tk.Canvas(
+            self._ui,
+            width=720,
+            height=360,
+            bg="#071328",
+            highlightthickness=0,
+            bd=0,
+        )
+        canvas.pack(fill="both", expand=True, padx=16, pady=8)
+        status = ttk.Label(
+            self._ui,
+            text="The crew is entering the Zombie Tower...",
+            style="Body.TLabel",
+        )
+        status.pack(pady=(0, 14))
+
+        rng = random.Random(2011)
+        stars = [
+            (rng.random(), rng.random(), rng.choice((1, 1, 2)))
+            for _ in range(36)
+        ]
+        crew = self.players[: self._zombie_human_count]
+        frames = 48
+        frame_delay_ms = 65
+
+        def draw_keis(x: float, y: float, scale: float) -> None:
+            head = 14 * scale
+            body = 18 * scale
+            canvas.create_rectangle(
+                x - head,
+                y - 28 * scale,
+                x + head,
+                y - 28 * scale + head,
+                fill="#83d96b",
+                outline="#d8ffbf",
+                width=2,
+                tags="scene",
+            )
+            canvas.create_rectangle(
+                x - body / 2,
+                y - 14 * scale,
+                x + body / 2,
+                y + 12 * scale,
+                fill="#56a94e",
+                outline="#d8ffbf",
+                width=2,
+                tags="scene",
+            )
+            canvas.create_rectangle(
+                x - 10 * scale,
+                y - 23 * scale,
+                x - 5 * scale,
+                y - 18 * scale,
+                fill="#142119",
+                outline="",
+                tags="scene",
+            )
+            canvas.create_rectangle(
+                x + 5 * scale,
+                y - 23 * scale,
+                x + 10 * scale,
+                y - 18 * scale,
+                fill="#142119",
+                outline="",
+                tags="scene",
+            )
+            canvas.create_line(
+                x - 5 * scale,
+                y + 12 * scale,
+                x - 12 * scale,
+                y + 24 * scale,
+                fill="#d8ffbf",
+                width=max(2, int(3 * scale)),
+                tags="scene",
+            )
+            canvas.create_line(
+                x + 5 * scale,
+                y + 12 * scale,
+                x + 12 * scale,
+                y + 24 * scale,
+                fill="#d8ffbf",
+                width=max(2, int(3 * scale)),
+                tags="scene",
+            )
+            canvas.create_text(
+                x,
+                y - 38 * scale,
+                text="ZOMBIES",
+                fill="#eaffdf",
+                font=(_font_family(), max(8, int(9 * scale)), "bold"),
+                tags="scene",
+            )
+
+        def animate(frame: int) -> None:
+            if not canvas.winfo_exists():
+                return
+            width = max(1, canvas.winfo_width())
+            height = max(1, canvas.winfo_height())
+            progress = min(1.0, frame / frames)
+            canvas.delete("scene")
+            canvas.create_rectangle(
+                0,
+                0,
+                width,
+                height,
+                fill="#071328",
+                outline="",
+                tags="scene",
+            )
+            for star_x, star_y, size in stars:
+                x = star_x * width
+                y = star_y * height
+                canvas.create_oval(
+                    x,
+                    y,
+                    x + size,
+                    y + size,
+                    fill="#d9e8ff",
+                    outline="",
+                    tags="scene",
+                )
+
+            planet_x = width * 0.84
+            planet_y = height * 0.5
+            planet_radius = min(height * 0.25, 82)
+            canvas.create_oval(
+                planet_x - planet_radius,
+                planet_y - planet_radius,
+                planet_x + planet_radius,
+                planet_y + planet_radius,
+                fill="#d58a48",
+                outline="#ffe0a6",
+                width=3,
+                tags="scene",
+            )
+            for band, color in enumerate(("#efb66a", "#b96e43", "#f0c77e")):
+                band_y = planet_y + (band - 1) * planet_radius * 0.32
+                canvas.create_oval(
+                    planet_x - planet_radius * 0.68,
+                    band_y - planet_radius * 0.11,
+                    planet_x + planet_radius * 0.68,
+                    band_y + planet_radius * 0.11,
+                    fill=color,
+                    outline="",
+                    tags="scene",
+                )
+            canvas.create_text(
+                planet_x,
+                planet_y + planet_radius + 20,
+                text="JUPITER",
+                fill="#fff0cf",
+                font=(_font_family(), 12, "bold"),
+                tags="scene",
+            )
+
+            ship_final_x = planet_x - planet_radius - 58
+            ship_x = 48 + (ship_final_x - 48) * progress
+            ship_y = height * 0.58 + math.sin(frame * 0.16) * 5
+            flame = 16 + 8 * abs(math.sin(frame * 0.35))
+            canvas.create_polygon(
+                ship_x - 42,
+                ship_y - 10,
+                ship_x - 42 - flame,
+                ship_y,
+                ship_x - 42,
+                ship_y + 10,
+                fill="#ff985a",
+                outline="#ffdb83",
+                tags="scene",
+            )
+            canvas.create_polygon(
+                ship_x - 42,
+                ship_y - 17,
+                ship_x + 24,
+                ship_y - 17,
+                ship_x + 52,
+                ship_y,
+                ship_x + 24,
+                ship_y + 17,
+                ship_x - 42,
+                ship_y + 17,
+                fill="#dceaff",
+                outline="#77d9ff",
+                width=3,
+                tags="scene",
+            )
+            visible_crew = min(4, len(crew))
+            crew_gap = 14
+            crew_start = ship_x - (visible_crew - 1) * crew_gap / 2
+            for crew_index, player in enumerate(crew[:visible_crew]):
+                visor_colors = {
+                    CASEOH_CHARACTER: "#ff985a",
+                    OALGO_CHARACTER: "#9ce3a2",
+                    SPEED_CHARACTER: "#7ad7ff",
+                    KREEKCRAFT_CHARACTER: "#d0a4ff",
+                }
+                visor = visor_colors.get(player.character, "#ffffff")
+                person_x = crew_start + crew_index * crew_gap
+                canvas.create_oval(
+                    person_x - 5,
+                    ship_y - 8,
+                    person_x + 5,
+                    ship_y + 2,
+                    fill=visor,
+                    outline="#263650",
+                    width=1,
+                    tags="scene",
+                )
+            canvas.create_text(
+                ship_x,
+                ship_y - 31,
+                text=f"{len(crew)} CREW",
+                fill="#eef5ff",
+                font=(_font_family(), 10, "bold"),
+                tags="scene",
+            )
+
+            chase_gap = 110 - 45 * progress
+            for index in range(2):
+                keis_x = ship_x - chase_gap - index * 36
+                keis_y = ship_y + 30 + math.sin(frame * 0.2 + index) * 5
+                draw_keis(keis_x, keis_y, 0.8)
+
+            status.configure(
+                text=(
+                    "The Zombies are chasing the crew!"
+                    if progress >= 0.35
+                    else "The crew is entering the Zombie Tower..."
+                )
+            )
+            if frame < frames:
+                self.after(frame_delay_ms, lambda: animate(frame + 1))
+            else:
+                status.configure(text="The Zombie Tower — the Zombies are closing in!")
+                self.after(700, self._begin_jupiter_incident)
+
+        self.after_idle(lambda: animate(0))
+
+    def _begin_jupiter_incident(self) -> None:
+        self._match_started_at = time.monotonic()
+        self._spawn_zombie()
+        self._start_player_roll(self.active)
+
     def clear(self) -> None:
         self._stop_match_timer()
         self._hide_log_overlay()
@@ -2577,7 +3073,6 @@ class CrashOutApp(tk.Tk):
         self._remove_widget_wallpaper(self._ui)
         self._card_faces = []
         self._hand_outer = None
-        self._party_canvas = None
         self._music_volume_label = None
         self.preview = None
         self.preview_status = None
@@ -3053,7 +3548,7 @@ class CrashOutApp(tk.Tk):
             self.game_mode == ZOMBIES_MODE
             and target_idx in self._zombie_indices
         ):
-            return "attack zombie"
+            return "attack Zombies"
         if self.game_mode == ZOMBIES_MODE and card.cure:
             return "cure you" if target_idx == self.active else "cure player"
         if card.lullaby:
@@ -3061,7 +3556,7 @@ class CrashOutApp(tk.Tk):
         if card.smoke:
             return "Smoke mark"
         if (
-            self.game_mode == "Teams"
+            self.team_mode
             and target_idx != self.active
             and self.team_assignments[target_idx] == self.team_assignments[self.active]
         ):
@@ -3104,7 +3599,7 @@ class CrashOutApp(tk.Tk):
                     if self.players[i].alive
                 ]
             return [self.active] if self.players[self.active].alive else []
-        if self.game_mode == "Teams":
+        if self.team_mode:
             team = self.team_assignments[self.active]
             teammates = [
                 i for i, player in enumerate(self.players)
@@ -3279,7 +3774,7 @@ class CrashOutApp(tk.Tk):
                     self.team_display_names.get(
                         self.team_assignments[i], self.team_assignments[i]
                     )
-                    if self.game_mode == "Teams"
+                    if self.team_mode
                     else None
                 ),
                 command=(lambda idx=i: self.confirm_play(idx)),
@@ -3302,6 +3797,75 @@ class CrashOutApp(tk.Tk):
 
     def _snapshot_hp(self) -> list[int]:
         return [p.hp for p in self.players]
+
+    def _change_survival_balance(
+        self, player_idx: int, amount: int, reason: str
+    ) -> bool:
+        if (
+            self.game_mode != SURVIVAL_DRAFT_MODE
+            or not 0 <= player_idx < len(self.players)
+        ):
+            return False
+        player = self.players[player_idx]
+        try:
+            balance = self._survival_store.adjust_balance(player.name, amount)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            messagebox.showerror(
+                "Jelly Bean Save Error",
+                f"Could not save {player.name}'s balance:\n{exc}",
+                parent=self,
+            )
+            return False
+        player.jelly_beans = balance
+        self._survival_balances[player.name.casefold()] = balance
+        self.append_log(
+            f"{player.name} {reason}; balance is now {balance} Jelly Beans."
+        )
+        return True
+
+    def _award_survival_kill(self, source_idx: int, target_idx: int) -> None:
+        if (
+            self.game_mode != SURVIVAL_DRAFT_MODE
+            or source_idx == target_idx
+            or not 0 <= target_idx < len(self.players)
+            or self.players[target_idx].alive
+            or target_idx in self._survival_kill_awarded
+        ):
+            return
+        if self._change_survival_balance(source_idx, 50, "earns 50 Jelly Beans"):
+            self._survival_kill_awarded.add(target_idx)
+
+    def _award_survival_kills(
+        self, before_hp: list[int], source_idx: int
+    ) -> None:
+        for target_idx, player in enumerate(self.players):
+            if (
+                target_idx < len(before_hp)
+                and target_idx != source_idx
+                and before_hp[target_idx] > 0
+                and not player.alive
+            ):
+                self._award_survival_kill(source_idx, target_idx)
+
+    def _award_survival_match_win(self, winner: str | None) -> None:
+        if (
+            self.game_mode != SURVIVAL_DRAFT_MODE
+            or winner is None
+            or self._survival_match_awarded
+        ):
+            return
+        winner_idx = next(
+            (
+                index
+                for index, player in enumerate(self.players)
+                if player.name == winner and player.alive
+            ),
+            None,
+        )
+        if winner_idx is not None and self._change_survival_balance(
+            winner_idx, 100, "wins and earns 100 Jelly Beans"
+        ):
+            self._survival_match_awarded = True
 
     def _record_new_deaths(self, before_hp: list[int], cause: str) -> None:
         for index, player in enumerate(self.players):
@@ -3336,7 +3900,7 @@ class CrashOutApp(tk.Tk):
         ):
             return
         if (
-            self.game_mode == "Teams"
+            self.team_mode
             and len(self.team_assignments) == len(self.players)
             and self.team_assignments[source_idx] == self.team_assignments[target_idx]
         ):
@@ -3351,7 +3915,7 @@ class CrashOutApp(tk.Tk):
 
         winning_team: str | None = None
         winning_indices: set[int] = set()
-        if self.game_mode == "Teams" and len(self.team_assignments) == len(self.players):
+        if self.team_mode and len(self.team_assignments) == len(self.players):
             living_teams = {
                 self.team_assignments[index]
                 for index, player in enumerate(self.players)
@@ -3384,7 +3948,7 @@ class CrashOutApp(tk.Tk):
         try:
             self._leaderboard_store.record_match(
                 records,
-                teams=self.game_mode == "Teams",
+                teams=self.team_mode,
             )
         except (OSError, sqlite3.Error) as exc:
             messagebox.showerror(
@@ -3798,9 +4362,9 @@ class CrashOutApp(tk.Tk):
         self._menu_text(
             center,
             (
-                "Choose Standard to battle, Teams to fight alongside assigned "
-                "teammates, Party to race across a shared Tetris board, or Zombies "
-                "to survive against a growing horde."
+                "Choose Standard for solo or team battles, Survival Draft to "
+                "auction cards with Jelly Beans, or Zombie Tower to "
+                "survive against a growing horde."
             ),
             tint,
             fg=theme.body_fg,
@@ -3813,24 +4377,45 @@ class CrashOutApp(tk.Tk):
         form.pack()
 
         self.game_mode_var = tk.StringVar(value="Standard")
+        self.standard_mode_var = tk.StringVar(value="Solo")
         ttk.Label(form, text="Game mode", style="SetupBody.TLabel").grid(
             row=0, column=0, sticky="e", pady=8, padx=8
         )
         game_mode = ttk.Combobox(
             form,
             textvariable=self.game_mode_var,
-            values=["Standard", "Teams", "Party", ZOMBIES_MODE],
+            values=["Standard", SURVIVAL_DRAFT_MODE, ZOMBIES_MODE],
             state="readonly",
-            width=18,
+            width=26,
             font=(_font_family(), 16),
             style="Setup.TCombobox",
         )
         game_mode.grid(row=0, column=1, sticky="w", padx=8)
         game_mode.bind("<<ComboboxSelected>>", self._on_game_mode_changed)
 
+        self._standard_mode_label = ttk.Label(
+            form, text="Standard play", style="SetupBody.TLabel"
+        )
+        self._standard_mode_label.grid(
+            row=1, column=0, sticky="e", pady=8, padx=8
+        )
+        self._standard_mode_picker = ttk.Combobox(
+            form,
+            textvariable=self.standard_mode_var,
+            values=["Solo", "Teams"],
+            state="readonly",
+            width=18,
+            font=(_font_family(), 16),
+            style="Setup.TCombobox",
+        )
+        self._standard_mode_picker.grid(row=1, column=1, sticky="w", padx=8)
+        self._standard_mode_picker.bind(
+            "<<ComboboxSelected>>", self._on_game_mode_changed
+        )
+
         self.mode_var = tk.StringVar(value="1")
         ttk.Label(form, text="Match size", style="SetupBody.TLabel").grid(
-            row=1, column=0, sticky="e", pady=8, padx=8
+            row=2, column=0, sticky="e", pady=8, padx=8
         )
         player_counts = ["1 — vs bot"] + [
             f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)
@@ -3845,12 +4430,12 @@ class CrashOutApp(tk.Tk):
             style="Setup.TCombobox",
         )
         modes.current(0)
-        modes.grid(row=1, column=1, sticky="w", padx=8)
+        modes.grid(row=2, column=1, sticky="w", padx=8)
         self._player_count_picker = modes
 
         self.hp_var = tk.StringVar(value=str(DEFAULT_STARTING_HP))
         hp_label = ttk.Label(form, text="Starting HP", style="SetupBody.TLabel")
-        hp_label.grid(row=2, column=0, sticky="e", pady=8, padx=8)
+        hp_label.grid(row=3, column=0, sticky="e", pady=8, padx=8)
         hp_entry = ttk.Entry(
             form,
             textvariable=self.hp_var,
@@ -3858,11 +4443,11 @@ class CrashOutApp(tk.Tk):
             font=(_font_family(), 16),
             style="Setup.TEntry",
         )
-        hp_entry.grid(row=2, column=1, sticky="w", padx=8)
+        hp_entry.grid(row=3, column=1, sticky="w", padx=8)
 
         self.pp_var = tk.StringVar(value=str(DEFAULT_POWER_POINTS))
         pp_label = ttk.Label(form, text="Power points / card", style="SetupBody.TLabel")
-        pp_label.grid(row=3, column=0, sticky="e", pady=8, padx=8)
+        pp_label.grid(row=4, column=0, sticky="e", pady=8, padx=8)
         pp_entry = ttk.Entry(
             form,
             textvariable=self.pp_var,
@@ -3870,13 +4455,13 @@ class CrashOutApp(tk.Tk):
             font=(_font_family(), 16),
             style="Setup.TEntry",
         )
-        pp_entry.grid(row=3, column=1, sticky="w", padx=8)
+        pp_entry.grid(row=4, column=1, sticky="w", padx=8)
 
         self.deck_size_var = tk.IntVar(value=DECK_SIZE)
         deck_size_label = ttk.Label(form, text="Max cards / deck", style="SetupBody.TLabel")
-        deck_size_label.grid(row=4, column=0, sticky="e", pady=8, padx=8)
+        deck_size_label.grid(row=5, column=0, sticky="e", pady=8, padx=8)
         deck_row = self._wallpaper_frame(form, tint)
-        deck_row.grid(row=4, column=1, sticky="w", padx=8)
+        deck_row.grid(row=5, column=1, sticky="w", padx=8)
         ThemedArtButton(
             deck_row,
             text="-",
@@ -3910,7 +4495,7 @@ class CrashOutApp(tk.Tk):
             style="Lab.TCheckbutton",
         )
         game_log_check.grid(
-            row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 0)
+            row=6, column=0, columnspan=2, sticky="w", padx=8, pady=(8, 0)
         )
 
         self.deck_inspector_var = tk.BooleanVar(value=self.show_deck_inspector)
@@ -3921,7 +4506,7 @@ class CrashOutApp(tk.Tk):
             style="Lab.TCheckbutton",
         )
         deck_inspector_check.grid(
-            row=6, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 8)
+            row=7, column=0, columnspan=2, sticky="w", padx=8, pady=(4, 8)
         )
 
         self._setup_rules_label = self._menu_text(
@@ -3933,17 +4518,6 @@ class CrashOutApp(tk.Tk):
             wraplength=720,
             pady=(24, 12),
         )
-        self._party_setup_widgets = [
-            hp_label,
-            hp_entry,
-            pp_label,
-            pp_entry,
-            deck_size_label,
-            deck_row,
-            game_log_check,
-            deck_inspector_check,
-        ]
-
         self._setup_start_button = ThemedArtButton(
             center,
             text="Start Game",
@@ -3954,6 +4528,7 @@ class CrashOutApp(tk.Tk):
             command=self.begin_card_lab,
         )
         self._setup_start_button.pack(pady=8)
+        self._on_game_mode_changed()
 
         online_row = tk.Frame(center, bg=tint)
         online_row.pack(pady=(6, 8))
@@ -3968,12 +4543,12 @@ class CrashOutApp(tk.Tk):
         ).pack(side="left", padx=6)
         ThemedArtButton(
             online_row,
-            text="Host on LAN",
+            text="Host on Vercel",
             width=200,
             height=48,
             palette="heavy_hit",
             text_scale=0.55,
-            command=self._host_lan_game,
+            command=self._host_vercel_game,
         ).pack(side="left", padx=6)
         join_row = tk.Frame(center, bg=tint)
         join_row.pack(pady=(0, 8))
@@ -4131,84 +4706,8 @@ class CrashOutApp(tk.Tk):
         if server_url:
             self._launch_online_window(server_url)
 
-    def _host_lan_game(self) -> None:
-        project_root = PROJECT_ROOT
-        with socket.socket() as probe:
-            probe.bind(("0.0.0.0", 0))
-            port = probe.getsockname()[1]
-        command = [
-            sys.executable,
-            "-m",
-            "uvicorn",
-            "server.app:app",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(port),
-        ]
-        try:
-            server = subprocess.Popen(
-                command,
-                cwd=project_root,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except OSError as exc:
-            messagebox.showerror("LAN Host", str(exc), parent=self)
-            return
-
-        local_url = f"http://127.0.0.1:{port}"
-        for _ in range(50):
-            if server.poll() is not None:
-                messagebox.showerror(
-                    "LAN Host",
-                    "The local game server stopped while starting. Install the "
-                    "windowed online dependencies and try again.",
-                    parent=self,
-                )
-                return
-            try:
-                with urlopen(f"{local_url}/api/host-info", timeout=0.3):
-                    break
-            except Exception:
-                time.sleep(0.1)
-        else:
-            server.terminate()
-            messagebox.showerror(
-                "LAN Host",
-                "The local game server did not become ready.",
-                parent=self,
-            )
-            return
-
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                probe.connect(("8.8.8.8", 80))
-                lan_ip = probe.getsockname()[0]
-        except OSError:
-            lan_ip = "127.0.0.1"
-        messagebox.showinfo(
-            "LAN Host",
-            f"Friends on the same Wi-Fi connect to http://{lan_ip}:{port}, "
-            "then enter the six-digit room code shown in the lobby.",
-            parent=self,
-        )
-        if sys.platform == "darwin":
-            self._lan_servers.append(server)
-            self._launch_online_window(local_url)
-            return
-        try:
-            self._launch_online_window(local_url)
-        finally:
-            if server.poll() is None:
-                server.terminate()
-                try:
-                    server.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+    def _host_vercel_game(self) -> None:
+        self._launch_online_window(VERCEL_MULTIPLAYER_URL)
 
     def _join_online_game(self) -> None:
         server_url = self._online_server_url()
@@ -4281,11 +4780,7 @@ class CrashOutApp(tk.Tk):
                 return
         except tk.TclError:
             return
-        self._set_menu_text(
-            self._setup_rules_label,
-            self._setup_rules_text(int(self.deck_size_var.get())),
-            wraplength=720,
-        )
+        self._on_game_mode_changed()
 
     def _deck_size_up(self) -> None:
         value = clamp_deck_size(int(self.deck_size_var.get()) + 1)
@@ -4299,82 +4794,71 @@ class CrashOutApp(tk.Tk):
 
     def _on_game_mode_changed(self, _event: tk.Event | None = None) -> None:
         self.game_mode = self.game_mode_var.get()
-        party = self.game_mode == "Party"
-        teams = self.game_mode == "Teams"
+        standard = self.game_mode == "Standard"
+        teams = standard and self.standard_mode_var.get() == "Teams"
+        self.team_mode = teams
         zombies = self.game_mode == ZOMBIES_MODE
-        player_counts = (
-            [f"{count} players" for count in range(2, 5)]
-            if party
-            else ["1 player"]
-            + [f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)]
-            if zombies
-            else [f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)]
-            if teams
-            else ["1 — vs bot"]
-            + [f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)]
-        )
+        survival_draft = self.game_mode == SURVIVAL_DRAFT_MODE
+        if standard and not teams:
+            player_counts = ["1 — vs bot"] + [
+                f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)
+            ]
+        elif zombies:
+            player_counts = ["1 player"] + [
+                f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)
+            ]
+        else:
+            player_counts = [
+                f"{count} players" for count in range(2, PLAYER_COUNT_MAX + 1)
+            ]
         self._player_count_picker.configure(values=player_counts)
         if self.mode_var.get() not in player_counts:
             self.mode_var.set(player_counts[0])
-        for widget in self._party_setup_widgets:
-            if party:
-                widget.grid_remove()
-            else:
-                widget.grid()
+        if standard:
+            self._standard_mode_label.grid()
+            self._standard_mode_picker.grid()
+        else:
+            self._standard_mode_label.grid_remove()
+            self._standard_mode_picker.grid_remove()
+        setup_options = (
+            self._setup_rules_text(int(self.deck_size_var.get()))
+            if standard
+            else (
+                "Survival Draft: new player names start with 500 Jelly Beans. "
+                "Bid in 1-bean increments; passing withdraws from that card. "
+                "Complete a deck with one free Mercy card, then battle for "
+                "50 beans per kill and 100 for a win. Trades exchange one card "
+                "for one card and require both players to accept."
+                if survival_draft
+                else (
+                    "Zombie Tower: floor N has N Zombies. Zombies gain 50 HP "
+                    "and 10 attack damage per floor. Survivors gain 50 max HP and "
+                    "heal 100 when starting each new floor. Random roles: Rogue "
+                    "deals 2x damage, Tank takes half damage, Assassin starts with "
+                    "2x HP, and Mage gets 2 extra unique cards. Roles do not "
+                    "repeat until all four have been used."
+                )
+            )
+        )
+        if teams:
+            setup_options = (
+                "Teams: after each deck, enter a team name and then a player "
+                "name. Players entering the same team name join that team. "
+                "Choose at least 2 players. Share healing with teammates; "
+                "damage and marks are ignored."
+            )
         self._set_menu_text(
             self._setup_rules_label,
-            (
-                "Party: choose a piece, rotation, and legal column; each piece drops "
-                "onto the shared 6×30 board. Players lock placements privately, then "
-                "reveal together. Duels settle overlaps. Race and claim ranks award "
-                "5 / 3 / 2 / 0 points."
-                if party
-                else (
-                    "Zombies: start with one 500-HP zombie. Defeat the wave, "
-                    "then press Start Wave to continue. Each wave has as many zombies "
-                    "as its wave number; "
-                    "zombie health increases by 50 and damage by 10 per wave."
-                    if zombies
-                    else (
-                        "Teams: after each deck, enter a team name and then a player "
-                        "name. Players entering the same team name join that team. "
-                        "Type a player count of 2 or more in Match size. Share "
-                        "healing with teammates; damage and marks are ignored."
-                        if teams
-                        else self._setup_rules_text(int(self.deck_size_var.get()))
-                    )
-                )
-            ),
+            setup_options,
             wraplength=720,
         )
-        self._player_count_picker.configure(
-            state="normal" if teams else "readonly"
-        )
         self._setup_start_button.set_text(
-            "Start Party"
-            if party
+            "Continue to Auction"
+            if survival_draft
             else "Continue to Card Lab"
         )
 
     def begin_card_lab(self) -> None:
-        if self.game_mode_var.get() == "Party":
-            count = int(self.mode_var.get().split()[0])
-            play_sfx(SFX_UI_CLICK)
-            self.game_mode = "Party"
-            self.show_deck_inspector = False
-            self.settings = MatchSettings(
-                count, DEFAULT_STARTING_HP, DEFAULT_POWER_POINTS, DECK_SIZE
-            )
-            self.starting_hp = DEFAULT_STARTING_HP
-            self.crafted = []
-            self.all_player_decks = []
-            self._randomized_bot_deck = None
-            self.player_names = []
-            self.crafting_player = 1
-            self.craft_slot = 1
-            self._collect_party_name(1)
-            return
-
         try:
             hp = int(self.hp_var.get().strip())
             pp = int(self.pp_var.get().strip())
@@ -4415,23 +4899,30 @@ class CrashOutApp(tk.Tk):
                 parent=self,
             )
             return
-        teams_mode = self.game_mode_var.get() == "Teams"
-        if (teams_mode and count < 2) or (
-            not teams_mode and not 1 <= count <= PLAYER_COUNT_MAX
+        selected_mode = self.game_mode_var.get()
+        teams_mode = (
+            selected_mode == "Standard"
+            and self.standard_mode_var.get() == "Teams"
+        )
+        survival_draft = selected_mode == SURVIVAL_DRAFT_MODE
+        if ((teams_mode or survival_draft) and count < 2) or (
+            not (teams_mode or survival_draft)
+            and not 1 <= count <= PLAYER_COUNT_MAX
         ):
             play_sfx(SFX_DENY)
             messagebox.showerror(
                 "Invalid match size",
                 (
-                    "Teams mode requires at least 2 players."
-                    if teams_mode
+                    "Teams and Survival Draft require at least 2 players."
+                    if teams_mode or survival_draft
                     else f"Choose between 1 and {PLAYER_COUNT_MAX} players."
                 ),
                 parent=self,
             )
             return
         self.settings = MatchSettings(count, hp, pp, deck_size)
-        self.game_mode = self.game_mode_var.get()
+        self.game_mode = selected_mode
+        self.team_mode = teams_mode
         self.enable_game_log = bool(self.game_log_var.get())
         self.show_deck_inspector = bool(self.deck_inspector_var.get())
         self.starting_hp = hp
@@ -4441,9 +4932,338 @@ class CrashOutApp(tk.Tk):
         self.player_names = []
         self.team_assignments = []
         self.team_display_names = {}
+        self._survival_balances = {}
+        self._survival_offer_card = None
+        self._survival_kill_awarded = set()
+        self._survival_match_awarded = False
+        self._survival_trade_offer = None
         self.crafting_player = 1
         self.craft_slot = 1
-        self.show_craft()
+        if survival_draft:
+            self._collect_survival_draft_names(1)
+        else:
+            self.show_craft()
+
+    def _collect_survival_draft_names(self, player_number: int) -> None:
+        assert self.settings is not None
+        if player_number > self.settings.player_count:
+            self._start_survival_draft()
+            return
+        self._ask_player_name(
+            player_number,
+            lambda: self._collect_survival_draft_names(player_number + 1),
+        )
+
+    def _start_survival_draft(self) -> None:
+        assert self.settings is not None
+        try:
+            balances = {
+                name.casefold(): self._survival_store.get_or_create_balance(name)
+                for name in self.player_names
+            }
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            messagebox.showerror(
+                "Jelly Bean Save Error",
+                f"Could not load player balances:\n{exc}",
+                parent=self,
+            )
+            self.show_setup()
+            return
+
+        self._survival_balances = balances
+        self._survival_cards_to_buy = self.settings.deck_size - 1
+        self.players = [
+            Player(
+                name=name,
+                hp=self.settings.starting_hp,
+                max_hp=self.settings.starting_hp * 2,
+                jelly_beans=balances[name.casefold()],
+            )
+            for name in self.player_names
+        ]
+        self._zombie_human_count = len(self.players)
+        self._match_kills = [0 for _ in self.players]
+        self._match_damage = [0 for _ in self.players]
+        self._game_log = ["Survival Draft auction begins."]
+        self._start_survival_auction_lot()
+
+    def _survival_cards_remaining(self, player_idx: int) -> int:
+        return max(
+            0,
+            self._survival_cards_to_buy - len(self.players[player_idx].hand),
+        )
+
+    def _survival_max_bid(self, player_idx: int) -> int:
+        player = self.players[player_idx]
+        remaining_after_this_card = max(
+            0, self._survival_cards_remaining(player_idx) - 1
+        )
+        return (player.jelly_beans or 0) - remaining_after_this_card
+
+    def _start_survival_auction_lot(self) -> None:
+        self._create_survival_auction_lot()
+        self._show_survival_auction()
+
+    def _create_survival_auction_lot(self) -> None:
+        assert self.settings is not None
+        cards = self._make_random_crafted_deck(
+            self.settings.power_points,
+            vs_bot=False,
+            deck_size=self.settings.deck_size,
+        )
+        self._survival_offer_card = copy.deepcopy(random.choice(cards))
+        self._survival_high_bid = 0
+        self._survival_high_bidder = None
+        self._survival_bid_candidates = {
+            index
+            for index in range(len(self.players))
+            if self._survival_cards_remaining(index) > 0
+        }
+        self._survival_passed = set()
+        self._survival_last_bidder = -1
+        self._survival_current_bidder = None
+
+    def _next_survival_bidder(self) -> int | None:
+        if not self.players:
+            return None
+        minimum_bid = self._survival_high_bid + 1
+        for offset in range(1, len(self.players) + 1):
+            player_idx = (self._survival_last_bidder + offset) % len(self.players)
+            if (
+                player_idx not in self._survival_bid_candidates
+                or player_idx == self._survival_high_bidder
+            ):
+                continue
+            if self._survival_max_bid(player_idx) < minimum_bid:
+                self._survival_bid_candidates.discard(player_idx)
+                self._survival_passed.add(player_idx)
+                self.append_log(
+                    f"{self.players[player_idx].name} cannot afford the minimum "
+                    "bid while saving for remaining cards, so they pass."
+                )
+                continue
+            return player_idx
+        return None
+
+    def _resolve_survival_auction_lot(self) -> bool:
+        if self._survival_high_bidder is None:
+            if all(
+                self._survival_max_bid(index) < 1
+                for index in range(len(self.players))
+                if self._survival_cards_remaining(index) > 0
+            ):
+                messagebox.showerror(
+                    "Insufficient Jelly Beans",
+                    "Every remaining player needs more Jelly Beans to finish "
+                    "their deck.",
+                    parent=self,
+                )
+                self.show_setup()
+                return False
+            self.append_log("Everyone passed; the card is discarded.")
+            return True
+
+        winner_idx = self._survival_high_bidder
+        winner = self.players[winner_idx]
+        try:
+            new_balance = self._survival_store.adjust_balance(
+                winner.name, -self._survival_high_bid
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            messagebox.showerror(
+                "Jelly Bean Save Error",
+                f"Could not save this card purchase:\n{exc}",
+                parent=self,
+            )
+            self.show_setup()
+            return False
+
+        assert self._survival_offer_card is not None
+        card = copy.deepcopy(self._survival_offer_card)
+        card.id = len(winner.hand) + 1
+        card.cooldown_remaining = 0
+        winner.hand.append(card)
+        winner.jelly_beans = new_balance
+        self._survival_balances[winner.name.casefold()] = new_balance
+        self.append_log(
+            f"{winner.name} wins {card.name} for {self._survival_high_bid} "
+            f"Jelly Beans."
+        )
+        return True
+
+    def _show_survival_auction(self) -> None:
+        while True:
+            if all(
+                self._survival_cards_remaining(index) == 0
+                for index in range(len(self.players))
+            ):
+                self._finish_survival_draft()
+                return
+
+            if self._survival_offer_card is None:
+                self._create_survival_auction_lot()
+
+            player_idx = self._next_survival_bidder()
+            if player_idx is None:
+                if not self._resolve_survival_auction_lot():
+                    return
+                self._create_survival_auction_lot()
+                continue
+
+            self._survival_current_bidder = player_idx
+            self._render_survival_auction()
+            return
+
+    def _render_survival_auction(self) -> None:
+        assert self._survival_offer_card is not None
+        assert self._survival_current_bidder is not None
+        theme = _theme()
+        self._screen = "survival_auction"
+        self.clear()
+        center = self._open_menu_panel(theme.screen_bg)
+        bidder = self.players[self._survival_current_bidder]
+        card = self._survival_offer_card
+        self._menu_text(
+            center,
+            "SURVIVAL DRAFT AUCTION",
+            theme.screen_bg,
+            fg=theme.title_fg,
+            size=30,
+            bold=True,
+        )
+        self._menu_text(
+            center,
+            (
+                f"Current bidder: {bidder.name} — "
+                f"{bidder.jelly_beans} Jelly Beans"
+            ),
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=18,
+            pady=(12, 8),
+        )
+        card_frame = tk.Frame(
+            center,
+            bg=theme.panel_bg,
+            highlightbackground=theme.panel_border,
+            highlightthickness=3,
+            padx=28,
+            pady=20,
+        )
+        card_frame.pack(pady=8)
+        tk.Label(
+            card_frame,
+            text=card.name,
+            bg=theme.panel_bg,
+            fg=theme.title_fg,
+            font=(_font_family(), 24, "bold"),
+        ).pack()
+        tk.Label(
+            card_frame,
+            text=f"{card.damage} damage  |  {card.heal} healing",
+            bg=theme.panel_bg,
+            fg=theme.body_fg,
+            font=(_font_family(), 16),
+        ).pack(pady=(8, 0))
+        high_bid_text = (
+            "No bids yet."
+            if self._survival_high_bidder is None
+            else (
+                f"High bid: {self._survival_high_bid} Jelly Beans by "
+                f"{self.players[self._survival_high_bidder].name}"
+            )
+        )
+        self._menu_text(
+            center,
+            high_bid_text,
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=16,
+            pady=(8, 6),
+        )
+        minimum_bid = self._survival_high_bid + 1
+        maximum_bid = self._survival_max_bid(self._survival_current_bidder)
+        self._menu_text(
+            center,
+            f"Your bid must be {minimum_bid}–{maximum_bid}. Passing withdraws you "
+            "from this card only.",
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=14,
+            pady=(4, 8),
+        )
+        bid_row = tk.Frame(center, bg=theme.screen_bg)
+        bid_row.pack()
+        self._survival_bid_var = tk.StringVar(value=str(minimum_bid))
+        ttk.Entry(
+            bid_row,
+            textvariable=self._survival_bid_var,
+            width=10,
+            font=(_font_family(), 16),
+            style="Setup.TEntry",
+        ).pack(side="left", padx=8)
+        ThemedArtButton(
+            bid_row,
+            text="Bid",
+            width=130,
+            height=44,
+            palette="selected",
+            command=self._submit_survival_bid,
+        ).pack(side="left", padx=8)
+        ThemedArtButton(
+            bid_row,
+            text="Pass",
+            width=130,
+            height=44,
+            palette="normal",
+            command=self._pass_survival_bid,
+        ).pack(side="left", padx=8)
+
+    def _submit_survival_bid(self) -> None:
+        player_idx = self._survival_current_bidder
+        if player_idx is None:
+            return
+        try:
+            amount = int(self._survival_bid_var.get().strip())
+        except ValueError:
+            messagebox.showerror(
+                "Invalid bid", "Enter a whole number of Jelly Beans.", parent=self
+            )
+            return
+        minimum_bid = self._survival_high_bid + 1
+        maximum_bid = self._survival_max_bid(player_idx)
+        if not minimum_bid <= amount <= maximum_bid:
+            messagebox.showerror(
+                "Invalid bid",
+                f"Your bid must be between {minimum_bid} and {maximum_bid}.",
+                parent=self,
+            )
+            return
+        self._survival_high_bid = amount
+        self._survival_high_bidder = player_idx
+        self._survival_last_bidder = player_idx
+        self.append_log(
+            f"{self.players[player_idx].name} bids {amount} Jelly Beans."
+        )
+        self._show_survival_auction()
+
+    def _pass_survival_bid(self) -> None:
+        player_idx = self._survival_current_bidder
+        if player_idx is None:
+            return
+        self._survival_bid_candidates.discard(player_idx)
+        self._survival_passed.add(player_idx)
+        self._survival_last_bidder = player_idx
+        self.append_log(f"{self.players[player_idx].name} passes on the card.")
+        self._show_survival_auction()
+
+    def _finish_survival_draft(self) -> None:
+        assert self.settings is not None
+        for player in self.players:
+            player.hand.append(make_mercy_card(self.settings.deck_size, player.hand))
+        self._survival_offer_card = None
+        self._game_log.append("All decks are complete. The battle begins.")
+        self.start_match()
 
     def show_craft(self) -> None:
         self._screen = "craft"
@@ -5479,7 +6299,7 @@ class CrashOutApp(tk.Tk):
     def _collect_random_player_info(self, player_number: int) -> None:
         assert self.settings is not None
         on_name = lambda: self._continue_random_player_info(player_number)
-        if self.game_mode == "Teams":
+        if self.team_mode:
             self._ask_player_team(
                 player_number,
                 lambda: self._ask_player_name(player_number, on_name),
@@ -5500,77 +6320,14 @@ class CrashOutApp(tk.Tk):
         *,
         vs_bot: bool,
         deck_size: int,
+        excluded_specials: set[str] | None = None,
     ) -> list[Card]:
-        pp = power_points
-        craftable_slots = deck_size - 1
-        special_flags = [
-            "heavy_hit",
-            "shields",
-            "poisons",
-            "lava",
-            "reaper",
-            "vampire",
-            "cure",
-            "freeze",
-            "gamble",
-            "lullaby",
-            "smoke",
-        ]
-        if not vs_bot and pp > STEAL_PP_COST:
-            special_flags.append("steals")
-        unique_count = min(
-            MAX_UNIQUE_CARDS_IN_DECK,
-            craftable_slots,
-            len(special_flags),
+        return make_random_crafted_deck(
+            power_points,
+            vs_bot=vs_bot,
+            deck_size=deck_size,
+            excluded_specials=excluded_specials,
         )
-        chosen_specials = random.sample(special_flags, unique_count)
-        cards: list[Card] = []
-
-        for slot, flag in enumerate(chosen_specials, start=1):
-            damage = 0
-            if flag == "steals":
-                damage = random.randint(0, stat_budget(pp, True))
-            elif flag == "heavy_hit":
-                damage = random.randint(0, pp)
-            elif flag == "poisons":
-                damage = pp
-            elif flag == "vampire":
-                damage = random.randint(1, pp)
-            card = craft_card(
-                slot,
-                damage,
-                pp,
-                cards,
-                **{flag: True},
-                deck_size=deck_size,
-            )
-            cards.append(card)
-
-        for slot in range(len(cards) + 1, craftable_slots + 1):
-            used_archetypes = {card_archetype(card) for card in cards}
-            buckets = list(range(11))
-            if not allows_duplicate_archetypes(deck_size):
-                buckets = [
-                    bucket
-                    for bucket in buckets
-                    if name_for_split(
-                        round(pp * bucket / 10),
-                        pp - round(pp * bucket / 10),
-                        pp,
-                    )
-                    not in used_archetypes
-                ]
-            bucket = random.choice(buckets or list(range(11)))
-            damage = round(pp * bucket / 10)
-            card = craft_card(
-                slot,
-                damage,
-                pp,
-                cards,
-                deck_size=deck_size,
-            )
-            cards.append(card)
-        return cards
 
     def _show_random_deck_roll(
         self,
@@ -5701,7 +6458,7 @@ class CrashOutApp(tk.Tk):
 
     def _finish_player_craft(self) -> None:
         assert self.settings is not None
-        if self.game_mode == "Teams":
+        if self.team_mode:
             self._ask_player_team(
                 self.crafting_player,
                 lambda: self._ask_player_name(
@@ -5727,7 +6484,7 @@ class CrashOutApp(tk.Tk):
             if team_name:
                 team_key = team_name.casefold()
                 if (
-                    self.game_mode == "Teams"
+                    self.team_mode
                     and player_number == self.settings.player_count
                     and self.team_assignments
                     and len(set(self.team_assignments + [team_key])) < 2
@@ -5765,7 +6522,9 @@ class CrashOutApp(tk.Tk):
     def start_match(self) -> None:
         assert self.settings is not None
         self._cheat_saved_hands.clear()
-        if self.settings.vs_bot and self.game_mode != ZOMBIES_MODE:
+        if self.game_mode == SURVIVAL_DRAFT_MODE:
+            pass
+        elif self.settings.vs_bot and self.game_mode != ZOMBIES_MODE:
             bot_deck = self._randomized_bot_deck or make_bot_deck(
                 self.settings.power_points, self.settings.deck_size
             )
@@ -5777,7 +6536,7 @@ class CrashOutApp(tk.Tk):
             self.players = make_players_from_mixed_decks(
                 self.all_player_decks, self.settings.starting_hp
             )
-        if self.game_mode == "Teams":
+        if self.team_mode:
             team_sizes = {
                 team: self.team_assignments.count(team)
                 for team in set(self.team_assignments)
@@ -5798,22 +6557,39 @@ class CrashOutApp(tk.Tk):
         self._zombie_round_acted = set()
         self._match_kills = [0 for _ in self.players]
         self._match_damage = [0 for _ in self.players]
-        self._leaderboard_pending = self.game_mode in ("Standard", "Teams")
+        self._leaderboard_pending = self.game_mode == "Standard"
+        self._survival_kill_awarded = set()
+        self._survival_match_awarded = False
         starting_player = random.choice(self.players[: self._zombie_human_count])
         self.active = self.players.index(starting_player)
         self._team_last_active = {}
         if (
-            self.game_mode == "Teams"
+            self.team_mode
             and len(self.team_assignments) == len(self.players)
         ):
             self._team_last_active[self.team_assignments[self.active]] = self.active
         self.pending_card = None
         self.pending_target_idx = None
         self._borrows = []
-        self._game_log = []
-        self._match_started_at = time.monotonic()
+        self._game_log = (
+            ["Survival Draft battle begins."]
+            if self.game_mode == SURVIVAL_DRAFT_MODE
+            else []
+        )
+        self._match_started_at = (
+            None if self.game_mode == ZOMBIES_MODE else time.monotonic()
+        )
         if self.game_mode == ZOMBIES_MODE:
-            self._spawn_zombie()
+            self._assign_jupiter_characters()
+            self._stop_match_timer()
+            if self.settings.vs_bot:
+                play_sfx(SFX_MATCH_START)
+            else:
+                play_sfx(SFX_DEAL)
+                play_sfx(SFX_MATCH_START, delay_ms=220)
+            start_bgm()
+            self._show_jupiter_role_reveal()
+            return
         self._stop_match_timer()
         if self.settings.vs_bot:
             play_sfx(SFX_MATCH_START)
@@ -5865,7 +6641,20 @@ class CrashOutApp(tk.Tk):
         name_entry.pack(pady=(0, 14))
 
         def submit(event: tk.Event | None = None) -> str | None:
-            self.player_names.append(name_var.get().strip() or default_name)
+            name = " ".join(name_var.get().split()) or default_name
+            if self.game_mode == SURVIVAL_DRAFT_MODE and any(
+                existing.casefold() == name.casefold()
+                for existing in self.player_names
+            ):
+                play_sfx(SFX_DENY)
+                messagebox.showerror(
+                    "Duplicate Player Name",
+                    "Survival Draft requires a unique name for every player.",
+                    parent=self,
+                )
+                name_entry.focus_set()
+                return "break" if event is not None else None
+            self.player_names.append(name)
             on_submit()
             return "break" if event is not None else None
 
@@ -5880,793 +6669,6 @@ class CrashOutApp(tk.Tk):
         ).pack()
         self.after_idle(name_entry.focus_set)
 
-    def _collect_party_name(self, player_number: int) -> None:
-        self._ask_player_name(
-            player_number,
-            lambda: self._continue_party_names(player_number),
-        )
-
-    def _continue_party_names(self, player_number: int) -> None:
-        assert self.settings is not None
-        next_player = player_number + 1
-        if next_player <= self.settings.player_count:
-            self._collect_party_name(next_player)
-            return
-        self._start_party_game()
-
-    def _start_party_game(self) -> None:
-        assert self.settings is not None
-        self.players = [
-            Player(
-                name=name,
-                hp=self.starting_hp,
-                max_hp=self.starting_hp * 2,
-            )
-            for name in self.player_names
-        ]
-        self._party_racers = self.players
-        self._party_board = starting_tiles(len(self._party_racers))
-        self._party_claims = [0] * len(self._party_racers)
-        self._party_progress = [0] * len(self._party_racers)
-        self._party_finish_round = [None] * len(self._party_racers)
-        self._party_blocked = set()
-        self._party_round = 1
-        self._party_placements = {}
-        self._party_conflicts = []
-        self._party_conflict_index = 0
-        self._party_duel_active = False
-        self._party_canvas = None
-        self._party_preview = set()
-        play_sfx(SFX_MATCH_START)
-        self._prepare_party_round()
-
-    def _prepare_party_round(self) -> None:
-        self._party_placements = {}
-        self._party_placement_order = [
-            idx
-            for idx in range(len(self._party_racers))
-            if self._party_finish_round[idx] is None and idx not in self._party_blocked
-        ]
-        self._party_place_cursor = 0
-        if not self._party_placement_order:
-            self._finish_party_race()
-            return
-        self._show_party_placement()
-
-    def _party_piece_shape(self) -> tuple[tuple[int, int], ...]:
-        piece = self._party_piece_var.get()
-        orientations = rotations(piece)
-        rotation_idx = int(self._party_rotation_var.get().rstrip("°")) // 90
-        return orientations[rotation_idx]
-
-    def _party_legal_rotations(
-        self, player_idx: int, piece: str
-    ) -> list[tuple[int, tuple[tuple[int, int], ...]]]:
-        return [
-            (rotation_idx, shape)
-            for rotation_idx, shape in enumerate(rotations(piece))
-            if legal_positions(
-                shape, owners=self._party_board, player_idx=player_idx
-            )
-        ]
-
-    def _party_refresh_controls(self, _event: tk.Event | None = None) -> None:
-        if self._screen != "party_place":
-            return
-        player_idx = self._party_placement_order[self._party_place_cursor]
-        try:
-            shape = self._party_piece_shape()
-        except (KeyError, ValueError, tk.TclError):
-            return
-        positions = legal_positions(
-            shape,
-            owners=self._party_board,
-            player_idx=player_idx,
-        )
-        columns = sorted({column for column, _ in positions})
-        rows = sorted({row for _, row in positions})
-        values = [str(column + 1) for column in columns]
-        row_values = [str(row + 1) for row in rows]
-        self._party_column_picker.configure(values=values)
-        self._party_row_picker.configure(values=row_values)
-        if self._party_column_var.get() not in values:
-            self._party_column_var.set(values[0] if values else "")
-        if self._party_row_var.get() not in row_values:
-            self._party_row_var.set(row_values[0] if row_values else "")
-        selected_position = None
-        if values and row_values:
-            selected_position = (
-                int(self._party_column_var.get()) - 1,
-                int(self._party_row_var.get()) - 1,
-            )
-        if positions and selected_position not in positions:
-            if _event is not None and _event.widget is self._party_row_picker:
-                matching = [
-                    position
-                    for position in positions
-                    if position[1] == selected_position[1]
-                ]
-            else:
-                matching = [
-                    position
-                    for position in positions
-                    if position[0] == selected_position[0]
-                ]
-            selected_position = matching[0] if matching else positions[0]
-            self._party_column_var.set(str(selected_position[0] + 1))
-            self._party_row_var.set(str(selected_position[1] + 1))
-        self._party_preview = set()
-        if selected_position is not None:
-            try:
-                self._party_preview = place_piece(
-                    shape,
-                    selected_position[0],
-                    selected_position[1],
-                    owners=self._party_board,
-                    player_idx=player_idx,
-                )
-            except ValueError:
-                self._party_preview = set()
-        self._party_place_button.state(
-            ("!disabled",) if self._party_preview else ("disabled",)
-        )
-        self._draw_party_board()
-
-    def _show_party_placement(self) -> None:
-        self._screen = "party_place"
-        self.clear()
-        if self._party_place_cursor >= len(self._party_placement_order):
-            self._reveal_party_placements()
-            return
-        player_idx = self._party_placement_order[self._party_place_cursor]
-        available_pieces = [
-            (piece, self._party_legal_rotations(player_idx, piece))
-            for piece in TETROMINOES
-        ]
-        available_pieces = [
-            (piece, legal_rotations)
-            for piece, legal_rotations in available_pieces
-            if legal_rotations
-        ]
-        if not available_pieces:
-            self._party_blocked.add(player_idx)
-            self.after_idle(self._advance_party_placement)
-            return
-        piece, legal_rotations = random.choice(available_pieces)
-        self._party_piece_var = tk.StringVar(value=piece)
-        self._party_rotation_var = tk.StringVar(
-            value=f"{90 * legal_rotations[0][0]}°"
-        )
-
-        theme = _theme()
-        self._ui_fill = True
-        self._ui_front_wallpaper = True
-        self.after_idle(self._relayout_ui)
-        panel = tk.Frame(
-            self._ui,
-            bg=theme.panel_bg,
-            highlightbackground=theme.panel_border,
-            highlightthickness=3,
-            padx=16,
-            pady=12,
-        )
-        panel.pack(fill="both", expand=True)
-        self._install_widget_wallpaper(panel, theme.screen_bg)
-        tk.Label(
-            panel,
-            text=f"PARTY RACE — ROUND {self._party_round}",
-            bg=theme.panel_bg,
-            fg=theme.title_fg,
-            font=(_font_family(), 20, "bold"),
-        ).pack(pady=(0, 4))
-        tk.Label(
-            panel,
-            text=(
-                f"Pass to {self._party_racers[player_idx].name}. "
-                "Your random piece is locked; choose its rotation, row, and column."
-            ),
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11),
-        ).pack(pady=(0, 8))
-        self._party_score_label = tk.Label(
-            panel,
-            text=self._party_score_text(),
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 10),
-            justify="center",
-            wraplength=820,
-        )
-        self._party_score_label.pack(pady=(0, 8))
-
-        self._party_canvas = tk.Canvas(
-            panel,
-            height=250,
-            bg=theme.screen_bg,
-            highlightbackground=theme.panel_border,
-            highlightthickness=1,
-        )
-        self._party_canvas.pack(fill="x", expand=True, pady=(0, 8))
-        self._party_canvas.bind("<Configure>", self._draw_party_board)
-        self._show_party_legend(panel)
-
-        controls = tk.Frame(panel, bg=theme.panel_bg)
-        controls.pack(pady=(0, 8))
-        tk.Label(
-            controls,
-            text=f"Random piece: {piece}",
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11, "bold"),
-        ).grid(row=0, column=0, rowspan=2, padx=8)
-
-        tk.Label(
-            controls,
-            text="Rotation",
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11, "bold"),
-        ).grid(row=0, column=1, padx=4)
-        self._party_rotation_picker = ttk.Combobox(
-            controls,
-            textvariable=self._party_rotation_var,
-            values=[f"{90 * index}°" for index, _ in legal_rotations],
-            width=7,
-            state="readonly",
-        )
-        self._party_rotation_picker.grid(row=1, column=1, padx=4)
-        self._party_rotation_picker.bind(
-            "<<ComboboxSelected>>", self._party_refresh_controls
-        )
-
-        tk.Label(
-            controls,
-            text="Column",
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11, "bold"),
-        ).grid(row=0, column=2, padx=4)
-        self._party_column_var = tk.StringVar()
-        self._party_column_picker = ttk.Combobox(
-            controls,
-            textvariable=self._party_column_var,
-            width=6,
-            state="readonly",
-        )
-        self._party_column_picker.grid(row=1, column=2, padx=4)
-        self._party_column_picker.bind(
-            "<<ComboboxSelected>>", self._party_refresh_controls
-        )
-
-        tk.Label(
-            controls,
-            text="Row",
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11, "bold"),
-        ).grid(row=0, column=3, padx=4)
-        self._party_row_var = tk.StringVar()
-        self._party_row_picker = ttk.Combobox(
-            controls,
-            textvariable=self._party_row_var,
-            width=6,
-            state="readonly",
-        )
-        self._party_row_picker.grid(row=1, column=3, padx=4)
-        self._party_row_picker.bind(
-            "<<ComboboxSelected>>", self._party_refresh_controls
-        )
-
-        self._party_place_button = ThemedArtButton(
-            controls,
-            "Lock Piece",
-            command=self._lock_party_placement,
-            width=160,
-            height=40,
-            palette="selected",
-        )
-        self._party_place_button.grid(row=1, column=4, padx=8)
-        ThemedArtButton(
-            panel,
-            "Reset Game",
-            command=self._reset_game,
-            width=140,
-            height=36,
-            palette="heavy_hit",
-        ).pack()
-        self._party_refresh_controls()
-        self.after_idle(self._draw_party_board)
-
-    def _party_score_text(self) -> str:
-        details = []
-        for idx, player in enumerate(self._party_racers):
-            status = (
-                f"FINISHED R{self._party_finish_round[idx]}"
-                if self._party_finish_round[idx] is not None
-                else f"{self._party_progress[idx] + 1}/{BOARD_WIDTH}"
-            )
-            if idx in self._party_blocked:
-                status = f"BLOCKED at {self._party_progress[idx] + 1}/{BOARD_WIDTH}"
-            details.append(
-                f"{player.name}: {status}  |  claimed {self._party_claims[idx]}"
-            )
-        return "     ".join(details)
-
-    def _party_player_colors(self) -> list[tuple[str, str, str]]:
-        art = _theme().cards
-        return [
-            art.normal,
-            art.heavy_hit,
-            art.steal,
-            art.poison,
-            art.selected,
-            art.heal,
-        ]
-
-    def _show_party_legend(self, parent: tk.Misc) -> None:
-        theme = _theme()
-        legend = tk.Frame(parent, bg=theme.panel_bg)
-        legend.pack(pady=(0, 8))
-        colors = self._party_player_colors()
-        for idx, player in enumerate(self._party_racers):
-            color = colors[idx % len(colors)]
-            entry = tk.Frame(legend, bg=theme.panel_bg)
-            entry.pack(side="left", padx=8)
-            tk.Label(
-                entry,
-                text=str(idx + 1),
-                bg=color[0],
-                fg=color[2],
-                font=(_font_family(), 10, "bold"),
-                width=2,
-                relief="solid",
-                borderwidth=2,
-                highlightbackground=color[1],
-                highlightthickness=2,
-            ).pack(side="left", padx=(0, 4))
-            tk.Label(
-                entry,
-                text=player.name,
-                bg=theme.panel_bg,
-                fg=theme.body_fg,
-                font=(_font_family(), 10, "bold"),
-            ).pack(side="left")
-
-    def _draw_party_board(self, _event: tk.Event | None = None) -> None:
-        canvas = self._party_canvas
-        if canvas is None:
-            return
-        try:
-            if not canvas.winfo_exists():
-                return
-        except tk.TclError:
-            return
-        width = canvas.winfo_width()
-        height = canvas.winfo_height()
-        if width < 20 or height < 20:
-            return
-        cell = max(4, min((width - 16) // BOARD_WIDTH, (height - 16) // BOARD_HEIGHT))
-        left = (width - cell * BOARD_WIDTH) // 2 + 12
-        top = (height - cell * BOARD_HEIGHT) // 2
-        theme = _theme()
-        colors = self._party_player_colors()
-        canvas.delete("all")
-        for y in range(BOARD_HEIGHT):
-            for x in range(BOARD_WIDTH):
-                x1, y1 = left + x * cell, top + y * cell
-                x2, y2 = x1 + cell, y1 + cell
-                owner = self._party_board.get((x, y))
-                fill = colors[owner % len(colors)][0] if owner is not None else theme.panel_bg
-                outline = _shift_hex(theme.panel_border, 18)
-                line_width = 1
-                if (x, y) in self._party_conflict_cells and self._screen == "party_reveal":
-                    fill = theme.cards.heavy_hit[1]
-                    outline = theme.cards.heavy_hit[2]
-                    line_width = 2
-                elif (x, y) in self._party_preview and self._screen == "party_place":
-                    fill = colors[self._party_placement_order[self._party_place_cursor] % len(colors)][1]
-                    outline = colors[self._party_placement_order[self._party_place_cursor] % len(colors)][2]
-                    line_width = 2
-                elif owner is not None:
-                    outline = colors[owner % len(colors)][1]
-                    line_width = 2
-                canvas.create_rectangle(
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    fill=fill,
-                    outline=outline,
-                    width=line_width,
-                )
-                if owner is not None and cell >= 12:
-                    canvas.create_text(
-                        (x1 + x2) / 2,
-                        (y1 + y2) / 2,
-                        text=str(owner + 1),
-                        fill=colors[owner % len(colors)][2],
-                        font=(_font_family(), max(8, min(11, cell // 2)), "bold"),
-                    )
-                elif (
-                    (x, y) in self._party_preview
-                    and self._screen == "party_place"
-                    and cell >= 12
-                ):
-                    canvas.create_text(
-                        (x1 + x2) / 2,
-                        (y1 + y2) / 2,
-                        text="+",
-                        fill=colors[
-                            self._party_placement_order[self._party_place_cursor]
-                            % len(colors)
-                        ][2],
-                        font=(_font_family(), max(8, min(11, cell // 2)), "bold"),
-                    )
-        for y in range(BOARD_HEIGHT):
-            canvas.create_text(
-                left - 8,
-                top + y * cell + cell // 2,
-                text=str(y + 1),
-                fill=theme.body_fg,
-                font=(_font_family(), 8, "bold"),
-                anchor="e",
-            )
-        for x in (0, BOARD_WIDTH - 1):
-            canvas.create_text(
-                left + x * cell + cell // 2,
-                top - 4,
-                text=str(x + 1),
-                fill=theme.body_fg,
-                font=(_font_family(), 8, "bold"),
-                anchor="s",
-            )
-
-    def _lock_party_placement(self) -> None:
-        if self._screen != "party_place":
-            return
-        player_idx = self._party_placement_order[self._party_place_cursor]
-        try:
-            column = int(self._party_column_var.get()) - 1
-            row = int(self._party_row_var.get()) - 1
-            cells = place_piece(
-                self._party_piece_shape(),
-                column,
-                row,
-                owners=self._party_board,
-                player_idx=player_idx,
-            )
-        except (ValueError, KeyError):
-            play_sfx(SFX_DENY)
-            return
-        self._party_placements[player_idx] = cells
-        self._party_progress[player_idx] = max(
-            self._party_progress[player_idx],
-            max(x for x, _ in cells),
-        )
-        play_sfx(SFX_CARD_PICK)
-        self._advance_party_placement()
-
-    def _advance_party_placement(self) -> None:
-        self._party_place_cursor += 1
-        self._show_party_placement()
-
-    def _reveal_party_placements(self) -> None:
-        self._screen = "party_reveal"
-        for player_idx, cells in self._party_placements.items():
-            apply_placement(self._party_board, cells, player_idx)
-        for idx, progress in enumerate(self._party_progress):
-            if progress >= BOARD_WIDTH - 1 and self._party_finish_round[idx] is None:
-                self._party_finish_round[idx] = self._party_round
-
-        groups = conflict_groups(self._party_placements)
-        self._party_conflicts = [
-            (tuple(sorted(contenders)), cells)
-            for contenders, cells in sorted(
-                groups.items(),
-                key=lambda item: (
-                    min((y, x) for x, y in item[1]),
-                    tuple(sorted(item[0])),
-                ),
-            )
-        ]
-        self._party_conflict_index = 0
-        self._party_conflict_cells = {
-            cell for _, cells in self._party_conflicts for cell in cells
-        }
-        self._show_party_reveal()
-
-    def _show_party_reveal(self) -> None:
-        self._screen = "party_reveal"
-        self.clear()
-        theme = _theme()
-        self._ui_fill = True
-        self._ui_front_wallpaper = True
-        self.after_idle(self._relayout_ui)
-        panel = tk.Frame(
-            self._ui,
-            bg=theme.panel_bg,
-            highlightbackground=theme.panel_border,
-            highlightthickness=3,
-            padx=16,
-            pady=12,
-        )
-        panel.pack(fill="both", expand=True)
-        self._install_widget_wallpaper(panel, theme.screen_bg)
-        clashes = sum(len(cells) for _, cells in self._party_conflicts)
-        title = f"ROUND {self._party_round} REVEALED"
-        explanation = (
-            f"{clashes} contested tile(s) — each clash is settled by a card duel."
-            if clashes
-            else "No intersections this round. The race continues."
-        )
-        tk.Label(
-            panel,
-            text=title,
-            bg=theme.panel_bg,
-            fg=theme.title_fg,
-            font=(_font_family(), 20, "bold"),
-        ).pack(pady=(0, 4))
-        tk.Label(
-            panel,
-            text=explanation,
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 12),
-        ).pack(pady=(0, 8))
-        self._party_score_label = tk.Label(
-            panel,
-            text=self._party_score_text(),
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 10),
-            justify="center",
-            wraplength=820,
-        )
-        self._party_score_label.pack(pady=(0, 8))
-        self._party_canvas = tk.Canvas(
-            panel,
-            height=250,
-            bg=theme.screen_bg,
-            highlightbackground=theme.panel_border,
-            highlightthickness=1,
-        )
-        self._party_canvas.pack(fill="x", expand=True, pady=(0, 8))
-        self._party_canvas.bind("<Configure>", self._draw_party_board)
-        self._show_party_legend(panel)
-        ThemedArtButton(
-            panel,
-            "Resolve Clashes" if clashes else "Continue Race",
-            command=(
-                self._start_next_party_conflict
-                if clashes
-                else self._complete_party_round
-            ),
-            width=210,
-            height=44,
-            palette="selected",
-        ).pack()
-        ThemedArtButton(
-            panel,
-            "Reset Game",
-            command=self._reset_game,
-            width=140,
-            height=36,
-            palette="heavy_hit",
-        ).pack(pady=(6, 0))
-        self.after_idle(self._draw_party_board)
-
-    def _start_next_party_conflict(self) -> None:
-        if self._party_conflict_index >= len(self._party_conflicts):
-            self._complete_party_round()
-            return
-        contenders, cells = self._party_conflicts[self._party_conflict_index]
-        self._party_conflict_players = list(contenders)
-        self._party_conflict_cells = set(cells)
-        self._party_tournament_champion = self._party_conflict_players[0]
-        self._party_tournament_next = 1
-        self._start_party_duel(
-            self._party_tournament_champion,
-            self._party_conflict_players[self._party_tournament_next],
-        )
-
-    def _start_party_duel(self, first_idx: int, second_idx: int) -> None:
-        assert self.settings is not None
-        self._party_duel_global_indices = [first_idx, second_idx]
-        decks: list[list[Card]] = []
-        for _ in range(2):
-            deck = self._make_random_crafted_deck(
-                self.settings.power_points,
-                vs_bot=False,
-                deck_size=DECK_SIZE,
-            )
-            deck.append(make_mercy_card(DECK_SIZE, deck))
-            decks.append(deck)
-        self._party_duel_players = make_players_from_mixed_decks(
-            decks,
-            self.settings.starting_hp,
-        )
-        for duel_idx, racer_idx in enumerate(self._party_duel_global_indices):
-            self._party_duel_players[duel_idx].name = self._party_racers[
-                racer_idx
-            ].name
-        self._party_duel_winner = None
-        self._show_random_deck_roll(
-            [
-                card
-                for player in self._party_duel_players
-                for card in player.hand
-            ],
-            title="BATTLE CARDS",
-            final_status="10-CARD DECKS READY",
-            on_complete=self._begin_party_crashout_match,
-            finish_sfx=SFX_DEAL,
-        )
-
-    def _begin_party_crashout_match(self) -> None:
-        self.players = self._party_duel_players
-        self._cheat_saved_hands.clear()
-        self._party_duel_active = True
-        self._party_duel_turn = random.randrange(len(self.players))
-        self._party_duel_turns = 0
-        self.active = self._party_duel_turn
-        self.pending_card = None
-        self.pending_target_idx = None
-        self._borrows = []
-        self._game_log = []
-        self._death_causes = {}
-        self._busy = False
-        play_sfx(SFX_MATCH_START)
-        start_bgm()
-        self.show_play(
-            "Tile clash — standard Crash Out rules with fresh 10-card decks."
-        )
-
-    def _show_party_duel_result(self, message: str) -> None:
-        self.clear()
-        theme = _theme()
-        panel = tk.Frame(
-            self._ui,
-            bg=theme.panel_bg,
-            highlightbackground=theme.panel_border,
-            highlightthickness=3,
-            padx=28,
-            pady=20,
-        )
-        panel.pack(expand=True)
-        assert self._party_duel_winner is not None
-        winner = self._party_racers[self._party_duel_winner]
-        cells = len(self._party_conflict_cells)
-        tk.Label(
-            panel,
-            text=f"{winner.name} wins the clash!",
-            bg=theme.panel_bg,
-            fg=theme.title_fg,
-            font=(_font_family(), 20, "bold"),
-        ).pack(pady=(0, 8))
-        tk.Label(
-            panel,
-            text=f"Claimed {cells} tile(s)  •  {message}",
-            bg=theme.panel_bg,
-            fg=theme.body_fg,
-            font=(_font_family(), 11),
-            wraplength=620,
-        ).pack(pady=(0, 12))
-        ThemedArtButton(
-            panel,
-            "Continue",
-            command=self._advance_party_tournament,
-            width=160,
-            height=42,
-            palette="selected",
-        ).pack()
-
-    def _advance_party_tournament(self) -> None:
-        assert self._party_duel_winner is not None
-        self._party_tournament_champion = self._party_duel_winner
-        self._party_tournament_next += 1
-        if self._party_tournament_next < len(self._party_conflict_players):
-            self._start_party_duel(
-                self._party_tournament_champion,
-                self._party_conflict_players[self._party_tournament_next],
-            )
-            return
-        winner = self._party_tournament_champion
-        apply_placement(
-            self._party_board,
-            self._party_conflict_cells,
-            winner,
-        )
-        self._party_claims[winner] += len(self._party_conflict_cells)
-        self._party_conflict_index += 1
-        self._start_next_party_conflict()
-
-    def _complete_party_round(self) -> None:
-        self._party_board = clear_completed_rows(self._party_board)
-        if all(
-            self._party_finish_round[idx] is not None or idx in self._party_blocked
-            for idx in range(len(self._party_racers))
-        ):
-            self._finish_party_race()
-            return
-        self._party_round += 1
-        self._prepare_party_round()
-
-    def _finish_party_race(self) -> None:
-        race_keys = [
-            (1, -finish_round)
-            if finish_round is not None
-            else (0, self._party_progress[idx])
-            for idx, finish_round in enumerate(self._party_finish_round)
-        ]
-        race_points = rank_points(race_keys)
-        claim_points = rank_points([(count,) for count in self._party_claims])
-        total_points = [
-            race_points[idx] + claim_points[idx]
-            for idx in range(len(self._party_racers))
-        ]
-        self._screen = "party_results"
-        self.clear()
-        theme = _theme()
-        center = self._open_menu_panel(theme.screen_bg)
-        self._menu_text(
-            center,
-            "PARTY RESULTS",
-            theme.screen_bg,
-            fg=theme.title_fg,
-            size=32,
-            bold=True,
-            pady=(0, 12),
-        )
-        highest = max(total_points, default=0)
-        winners = [
-            self._party_racers[idx].name
-            for idx, points in enumerate(total_points)
-            if points == highest
-        ]
-        self._menu_text(
-            center,
-            f"Winner: {', '.join(winners)} — {highest} points",
-            theme.screen_bg,
-            fg=theme.title_fg,
-            size=18,
-            bold=True,
-            pady=(0, 10),
-        )
-        ranking = sorted(
-            range(len(self._party_racers)),
-            key=lambda idx: (
-                -total_points[idx],
-                self._party_finish_round[idx] or self._party_round + 1,
-                -self._party_claims[idx],
-            ),
-        )
-        for rank, idx in enumerate(ranking, start=1):
-            finish = (
-                f"finished in round {self._party_finish_round[idx]}"
-                if self._party_finish_round[idx] is not None
-                else f"reached tile {self._party_progress[idx] + 1}/{BOARD_WIDTH}"
-            )
-            self._menu_text(
-                center,
-                (
-                    f"{rank}. {self._party_racers[idx].name} — {total_points[idx]} pts "
-                    f"(race {race_points[idx]}, claims {claim_points[idx]}; "
-                    f"{self._party_claims[idx]} tile(s) claimed; {finish})"
-                ),
-                theme.screen_bg,
-                fg=theme.body_fg,
-                size=14,
-                pady=3,
-            )
-        ThemedArtButton(
-            center,
-            "Reset Game",
-            command=self._reset_game,
-            width=200,
-            height=48,
-            palette="heavy_hit",
-        ).pack(pady=(16, 0))
 
     def _start_player_roll(self, final_idx: int) -> None:
         self.clear()
@@ -6736,7 +6738,7 @@ class CrashOutApp(tk.Tk):
             play_sfx(SFX_TURN_START)
             def begin_match() -> None:
                 if self.game_mode == ZOMBIES_MODE:
-                    start_msg = "The zombie horde is coming! "
+                    start_msg = "The Zombies are coming! "
                 else:
                     start_msg = (
                         "Craftable cards shuffled and dealt! "
@@ -6894,7 +6896,7 @@ class CrashOutApp(tk.Tk):
         for i, p in enumerate(self.players):
             team_name = (
                 self.team_display_names[self.team_assignments[i]]
-                if self.game_mode == "Teams"
+                if self.team_mode
                 else None
             )
             chip = PixelHudChip(
@@ -6907,7 +6909,15 @@ class CrashOutApp(tk.Tk):
             chip.pack(side="left", padx=6)
             self._hud_chips.append(chip)
 
-        ttk.Label(play_area, text="CRASH OUT", style="Title.TLabel").pack()
+        ttk.Label(
+            play_area,
+            text=(
+                "ZOMBIE TOWER"
+                if self.game_mode == ZOMBIES_MODE
+                else "CRASH OUT"
+            ),
+            style="Title.TLabel",
+        ).pack()
         ttk.Label(
             play_area,
             text=banner_msg or f"Turn — {player.name}",
@@ -6923,6 +6933,15 @@ class CrashOutApp(tk.Tk):
 
         btn_row = tk.Frame(play_area, bg=_theme().screen_bg)
         btn_row.pack(pady=(0, 10))
+        if self.game_mode == SURVIVAL_DRAFT_MODE:
+            ThemedArtButton(
+                btn_row,
+                "Trade",
+                command=self._show_survival_trade,
+                width=130,
+                height=44,
+                palette="steal",
+            ).pack(side="left", padx=6)
         if self.enable_game_log:
             ThemedArtButton(
                 btn_row,
@@ -6955,12 +6974,12 @@ class CrashOutApp(tk.Tk):
         if self.game_mode == ZOMBIES_MODE and self._zombie_wave_waiting:
             ttk.Label(
                 action,
-                text=f"Wave {self._zombie_wave} cleared!",
+                text=f"Floor {self._zombie_wave} cleared!",
                 style="Body.TLabel",
             ).pack(pady=(40, 16))
             ThemedArtButton(
                 action,
-                text=f"Start Wave {self._zombie_wave + 1}",
+                text=f"Start Floor {self._zombie_wave + 1}",
                 command=self._start_next_zombie_wave,
                 width=260,
                 height=56,
@@ -6990,6 +7009,304 @@ class CrashOutApp(tk.Tk):
         self._hand_outer.bind("<Configure>", self._layout_hand_cards)
         self._refresh_hand_cards(player)
         self.after_idle(self._layout_hand_cards)
+
+    def _show_survival_trade(self) -> None:
+        if (
+            self.game_mode != SURVIVAL_DRAFT_MODE
+            or self._screen != "play"
+            or self._busy
+            or not self.players
+        ):
+            return
+        active_player = self.players[self.active]
+        opponents = [
+            index
+            for index, player in enumerate(self.players)
+            if index != self.active and player.alive
+        ]
+        if not active_player.alive or not opponents:
+            messagebox.showinfo(
+                "Trade unavailable",
+                "There are no living opponents to trade with.",
+                parent=self,
+            )
+            return
+
+        self._screen = "survival_trade"
+        self.clear()
+        theme = _theme()
+        center = self._open_menu_panel(theme.screen_bg)
+        self._menu_text(
+            center,
+            "PROPOSE A TRADE",
+            theme.screen_bg,
+            fg=theme.title_fg,
+            size=30,
+            bold=True,
+        )
+        self._menu_text(
+            center,
+            "Offer one card for one card. The other player must accept; no "
+            "Jelly Beans are exchanged. Proposing uses your turn if accepted "
+            "or rejected.",
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=15,
+            wraplength=560,
+            pady=(12, 16),
+        )
+        form = self._wallpaper_frame(center, theme.screen_bg)
+        form.pack()
+        target_labels = {
+            f"{index + 1}: {self.players[index].name}": index
+            for index in opponents
+        }
+        target_var = tk.StringVar(value=next(iter(target_labels)))
+        ttk.Label(form, text="Player", style="SetupBody.TLabel").grid(
+            row=0, column=0, sticky="e", padx=8, pady=8
+        )
+        target_picker = ttk.Combobox(
+            form,
+            textvariable=target_var,
+            values=list(target_labels),
+            state="readonly",
+            width=24,
+            font=(_font_family(), 14),
+            style="Setup.TCombobox",
+        )
+        target_picker.grid(row=0, column=1, sticky="w", padx=8, pady=8)
+        ttk.Label(form, text="Your card", style="SetupBody.TLabel").grid(
+            row=1, column=0, sticky="e", padx=8, pady=8
+        )
+        own_cards = {
+            f"{card.id}: {card.name}": card.id
+            for card in active_player.hand
+            if card.borrowed_from is None
+        }
+        own_var = tk.StringVar(value=next(iter(own_cards), ""))
+        own_picker = ttk.Combobox(
+            form,
+            textvariable=own_var,
+            values=list(own_cards),
+            state="readonly",
+            width=24,
+            font=(_font_family(), 14),
+            style="Setup.TCombobox",
+        )
+        own_picker.grid(row=1, column=1, sticky="w", padx=8, pady=8)
+        ttk.Label(form, text="Request card", style="SetupBody.TLabel").grid(
+            row=2, column=0, sticky="e", padx=8, pady=8
+        )
+        requested_cards: dict[str, int] = {}
+        requested_var = tk.StringVar()
+        requested_picker = ttk.Combobox(
+            form,
+            textvariable=requested_var,
+            state="readonly",
+            width=24,
+            font=(_font_family(), 14),
+            style="Setup.TCombobox",
+        )
+        requested_picker.grid(row=2, column=1, sticky="w", padx=8, pady=8)
+
+        def update_requested_cards(_event: tk.Event | None = None) -> None:
+            target_idx = target_labels.get(target_var.get())
+            requested_cards.clear()
+            if target_idx is not None:
+                requested_cards.update(
+                    {
+                        f"{card.id}: {card.name}": card.id
+                        for card in self.players[target_idx].hand
+                        if card.borrowed_from is None
+                    }
+                )
+            values = list(requested_cards)
+            requested_picker.configure(values=values)
+            requested_var.set(values[0] if values else "")
+
+        target_picker.bind("<<ComboboxSelected>>", update_requested_cards)
+        update_requested_cards()
+
+        def propose() -> None:
+            target_idx = target_labels.get(target_var.get())
+            own_card_id = own_cards.get(own_var.get())
+            requested_card_id = requested_cards.get(requested_var.get())
+            if (
+                target_idx is None
+                or own_card_id is None
+                or requested_card_id is None
+            ):
+                messagebox.showerror(
+                    "Invalid trade",
+                    "Select a player and one card from each hand.",
+                    parent=self,
+                )
+                return
+            self._survival_trade_offer = (
+                self.active,
+                target_idx,
+                own_card_id,
+                requested_card_id,
+            )
+            self.append_log(
+                f"{active_player.name} offers {own_var.get()} "
+                f"for {self.players[target_idx].name}'s card."
+            )
+            self._show_survival_trade_response()
+
+        buttons = tk.Frame(center, bg=theme.screen_bg)
+        buttons.pack(pady=(16, 0))
+        ThemedArtButton(
+            buttons,
+            "Propose",
+            command=propose,
+            width=150,
+            height=44,
+            palette="selected",
+        ).pack(side="left", padx=8)
+        ThemedArtButton(
+            buttons,
+            "Cancel",
+            command=lambda: self.show_play(self._play_banner),
+            width=150,
+            height=44,
+            palette="normal",
+        ).pack(side="left", padx=8)
+
+    def _survival_card_by_id(self, player_idx: int, card_id: int) -> Card | None:
+        return next(
+            (card for card in self.players[player_idx].hand if card.id == card_id),
+            None,
+        )
+
+    def _show_survival_trade_response(self) -> None:
+        offer = self._survival_trade_offer
+        if offer is None:
+            return
+        from_idx, to_idx, offered_id, requested_id = offer
+        offered_card = self._survival_card_by_id(from_idx, offered_id)
+        requested_card = self._survival_card_by_id(to_idx, requested_id)
+        if offered_card is None or requested_card is None:
+            messagebox.showerror(
+                "Trade unavailable",
+                "One of the selected cards is no longer available.",
+                parent=self,
+            )
+            self._survival_trade_offer = None
+            self.show_play(self._play_banner)
+            return
+
+        self._screen = "survival_trade_response"
+        self.clear()
+        theme = _theme()
+        center = self._open_menu_panel(theme.screen_bg)
+        self._menu_text(
+            center,
+            f"TRADE OFFER FOR {self.players[to_idx].name.upper()}",
+            theme.screen_bg,
+            fg=theme.title_fg,
+            size=26,
+            bold=True,
+        )
+        self._menu_text(
+            center,
+            (
+                f"{self.players[from_idx].name} offers "
+                f"{offered_card.name} for your {requested_card.name}.\n\n"
+                f"{self.players[from_idx].name} has accepted by proposing. "
+                "Accept to complete the exchange."
+            ),
+            theme.screen_bg,
+            fg=theme.body_fg,
+            size=18,
+            wraplength=560,
+            pady=(18, 20),
+        )
+        buttons = tk.Frame(center, bg=theme.screen_bg)
+        buttons.pack()
+        ThemedArtButton(
+            buttons,
+            "Accept Trade",
+            command=self._accept_survival_trade,
+            width=180,
+            height=48,
+            palette="selected",
+        ).pack(side="left", padx=8)
+        ThemedArtButton(
+            buttons,
+            "Reject Trade",
+            command=self._reject_survival_trade,
+            width=180,
+            height=48,
+            palette="poison",
+        ).pack(side="left", padx=8)
+
+    def _accept_survival_trade(self) -> None:
+        offer = self._survival_trade_offer
+        if offer is None:
+            return
+        from_idx, to_idx, offered_id, requested_id = offer
+        offered_card = self._survival_card_by_id(from_idx, offered_id)
+        requested_card = self._survival_card_by_id(to_idx, requested_id)
+        if offered_card is None or requested_card is None:
+            messagebox.showerror(
+                "Trade unavailable",
+                "One of the selected cards is no longer available.",
+                parent=self,
+            )
+            self._survival_trade_offer = None
+            self.show_play(self._play_banner)
+            return
+
+        self._detach_survival_trade_card(offered_card, from_idx)
+        self._detach_survival_trade_card(requested_card, to_idx)
+        self.players[from_idx].hand.remove(offered_card)
+        self.players[to_idx].hand.remove(requested_card)
+        offered_card.id = max(
+            (card.id for card in self.players[to_idx].hand), default=0
+        ) + 1
+        requested_card.id = max(
+            (card.id for card in self.players[from_idx].hand), default=0
+        ) + 1
+        self.players[to_idx].hand.append(offered_card)
+        self.players[from_idx].hand.append(requested_card)
+        self.append_log(
+            f"{self.players[from_idx].name} and {self.players[to_idx].name} "
+            "complete their card trade."
+        )
+        self._survival_trade_offer = None
+        self.after_resolve()
+
+    def _detach_survival_trade_card(self, card: Card, owner_idx: int) -> None:
+        old_id = card.id
+        owner = self.players[owner_idx]
+        owner.freeze_card_cooling_ids.discard(old_id)
+        owner.freeze_cooldown_turns.pop(old_id, None)
+        if owner.last_card_id == old_id:
+            owner.last_card_id = None
+        for player in self.players:
+            player.freeze_sources = [
+                source
+                for source in player.freeze_sources
+                if not (
+                    source.source_idx == owner_idx and source.card_id == old_id
+                )
+            ]
+        card.cooldown_remaining = 0
+        card.lava_marked = False
+        card.borrowed_from = None
+
+    def _reject_survival_trade(self) -> None:
+        offer = self._survival_trade_offer
+        if offer is None:
+            return
+        from_idx, to_idx, _offered_id, _requested_id = offer
+        self.append_log(
+            f"{self.players[to_idx].name} rejects "
+            f"{self.players[from_idx].name}'s trade offer."
+        )
+        self._survival_trade_offer = None
+        self.after_resolve()
 
     def surrender(self) -> None:
         if self._screen != "play" or self._busy or not self.players:
@@ -7050,7 +7367,7 @@ class CrashOutApp(tk.Tk):
         play_card_play_sfx(card)
         self.append_log(f"{player.name} plays {card.name}")
         is_teammate_target = (
-            self.game_mode == "Teams"
+            self.team_mode
             and target_idx != self.active
             and self.team_assignments[target_idx] == self.team_assignments[self.active]
         )
@@ -7098,6 +7415,7 @@ class CrashOutApp(tk.Tk):
             ):
                 self.append_log("  " + line)
         self._record_new_deaths(before_hp, card.name)
+        self._award_survival_kills(before_hp, self.active)
         if self.__dict__.get("_leaderboard_pending", False):
             self._record_match_action_damage(before_hp, self.active)
         floated = self._show_hp_floaters(before_hp)
@@ -7134,6 +7452,7 @@ class CrashOutApp(tk.Tk):
             ):
                 self.append_log("  " + line)
             self._record_new_deaths(before_hp, card.name)
+            self._award_survival_kills(before_hp, self.active)
             if self.__dict__.get("_leaderboard_pending", False):
                 self._record_match_action_damage(before_hp, self.active)
             floated = self._show_hp_floaters(before_hp)
@@ -7151,20 +7470,13 @@ class CrashOutApp(tk.Tk):
     def after_resolve(self) -> None:
         if self.game_mode == ZOMBIES_MODE:
             self._zombie_round_acted.add(self.active)
-        winner = check_winner(self.players)
-        if self._party_duel_active:
-            if winner is not None:
-                self._finish_party_duel(winner)
-                return
-            self.advance_turn()
-            return
         match_winner = self._match_winner_name()
         if match_winner is not None:
             self.show_game_over(match_winner)
             return
         if self.game_mode == ZOMBIES_MODE and self._zombie_wave_is_cleared():
             self._zombie_wave_waiting = True
-            self.show_play(f"Wave {self._zombie_wave} cleared!")
+            self.show_play(f"Floor {self._zombie_wave} cleared!")
             return
         self.advance_turn()
 
@@ -7174,7 +7486,7 @@ class CrashOutApp(tk.Tk):
             if not any(player.alive for player in self.players[:human_count]):
                 return "Zombies"
             return None
-        if self.game_mode == "Teams":
+        if self.team_mode:
             living_teams = {
                 self.team_assignments[index]
                 for index, player in enumerate(self.players)
@@ -7187,29 +7499,6 @@ class CrashOutApp(tk.Tk):
         winner = check_winner(self.players)
         return winner.name if winner is not None else None
 
-    def _finish_party_duel(self, winner: Player | None) -> None:
-        if not self._party_duel_active:
-            return
-        if winner is None:
-            duel_winner_idx = random.randrange(len(self._party_duel_global_indices))
-            outcome = "Both players were knocked out; the clash was awarded by tiebreak."
-        else:
-            duel_winner_idx = self.players.index(winner)
-            outcome = f"{winner.name} wins with {winner.hp} HP remaining."
-        self._party_duel_winner = self._party_duel_global_indices[duel_winner_idx]
-        self._party_duel_active = False
-        self._party_duel_players = []
-        self.players = self._party_racers
-        self._cheat_saved_hands.clear()
-        self.pending_card = None
-        self.pending_target_idx = None
-        self._busy = False
-        stop_bgm()
-        play_sfx(SFX_WIN)
-        self._screen = "party_duel_result"
-        self._show_party_duel_result(
-            f"Standard Crash Out match — {outcome}"
-        )
 
     def _next_turn_index(self) -> int | None:
         state = self.__dict__
@@ -7220,7 +7509,7 @@ class CrashOutApp(tk.Tk):
             return next_alive_index(players[:human_count], active)
         assignments = state.get("team_assignments", [])
         if (
-            state.get("game_mode", "Standard") == "Teams"
+            state.get("team_mode", False)
             and len(assignments) == len(players)
         ):
             teams = list(dict.fromkeys(assignments))
@@ -7294,7 +7583,7 @@ class CrashOutApp(tk.Tk):
                     source_frozen=zombie.freeze_skip_turns > 0,
                 ):
                     self.append_log("  " + line)
-                self._record_new_deaths(before_hp, "Zombie")
+                self._record_new_deaths(before_hp, "Zombies")
             for line in tick_freeze_on_turn_end(self.players, zombie_idx):
                 self.append_log("  " + line)
             for line in tick_turn_cooldowns(self.players, zombie_idx):
@@ -7311,7 +7600,8 @@ class CrashOutApp(tk.Tk):
         self._zombie_wave_waiting = False
         self._zombie_wave += 1
         self._zombie_round_acted.clear()
-        self.append_log(f"Wave {self._zombie_wave} begins.")
+        self.append_log(f"Floor {self._zombie_wave} begins.")
+        self._apply_jupiter_wave_bonus()
         for zombie_idx in sorted(self._zombie_indices, reverse=True):
             if zombie_idx < len(self.players):
                 del self.players[zombie_idx]
@@ -7325,7 +7615,7 @@ class CrashOutApp(tk.Tk):
 
     def advance_turn(self) -> None:
         if self.game_mode == ZOMBIES_MODE and self._zombie_wave_waiting:
-            self.show_play(f"Wave {self._zombie_wave} cleared!")
+            self.show_play(f"Floor {self._zombie_wave} cleared!")
             return
         while True:
             if self.game_mode == ZOMBIES_MODE:
@@ -7342,31 +7632,36 @@ class CrashOutApp(tk.Tk):
                         return
                     if self._zombie_wave_is_cleared():
                         self._zombie_wave_waiting = True
-                        self.show_play(f"Wave {self._zombie_wave} cleared!")
+                        self.show_play(f"Floor {self._zombie_wave} cleared!")
                         return
             nxt = self._next_turn_index()
             if nxt is None:
-                if self._party_duel_active:
-                    self._finish_party_duel(None)
-                else:
-                    self.show_game_over(None)
+                self.show_game_over(None)
                 return
             self.active = nxt
             state = self.__dict__
             team_assignments = state.get("team_assignments", [])
             if (
-                state.get("game_mode", "Standard") == "Teams"
+                state.get("team_mode", False)
                 and len(team_assignments) == len(self.players)
             ):
                 state.setdefault("_team_last_active", {})[
                     team_assignments[self.active]
                 ] = self.active
             before_hp = self._snapshot_hp()
-            reaper_damage_callback = (
-                self._record_match_damage
-                if state.get("_leaderboard_pending", False)
-                else None
-            )
+            reaper_damage_callback = None
+            if state.get("_leaderboard_pending", False) or (
+                self.game_mode == SURVIVAL_DRAFT_MODE
+            ):
+                def reaper_damage_callback(
+                    source_idx: int, target_idx: int, amount: int
+                ) -> None:
+                    if state.get("_leaderboard_pending", False):
+                        self._record_match_damage(
+                            source_idx, target_idx, amount
+                        )
+                    self._award_survival_kill(source_idx, target_idx)
+
             for line in tick_reaper_marks(
                 self.players, on_damage=reaper_damage_callback
             ):
@@ -7378,28 +7673,25 @@ class CrashOutApp(tk.Tk):
                     self.show_game_over(winner)
                     return
             if not self.players[self.active].alive:
-                winner = (
-                    check_winner(self.players)
-                    if self._party_duel_active
-                    else self._match_winner_name()
-                )
+                winner = self._match_winner_name()
                 if winner is not None:
-                    if self._party_duel_active:
-                        self._finish_party_duel(winner)
-                    else:
-                        self.show_game_over(winner)
+                    self.show_game_over(winner)
                     return
                 if self.game_mode == ZOMBIES_MODE:
                     self._zombie_round_acted.add(self.active)
                 continue
             before_hp = self._snapshot_hp()
             poison_damage_callback = None
-            if state.get("_leaderboard_pending", False):
-                poison_damage_callback = (
-                    lambda source_idx, amount: self._record_match_damage(
-                        source_idx, self.active, amount
-                    )
-                )
+            if state.get("_leaderboard_pending", False) or (
+                self.game_mode == SURVIVAL_DRAFT_MODE
+            ):
+                def poison_damage_callback(source_idx: int, amount: int) -> None:
+                    if state.get("_leaderboard_pending", False):
+                        self._record_match_damage(
+                            source_idx, self.active, amount
+                        )
+                    self._award_survival_kill(source_idx, self.active)
+
             for line in tick_poisons_on_turn_start(
                 self.players[self.active],
                 self.players,
@@ -7408,16 +7700,9 @@ class CrashOutApp(tk.Tk):
                 self.append_log("  " + line)
             self._record_new_deaths(before_hp, "Poison")
             if not self.players[self.active].alive:
-                winner = (
-                    check_winner(self.players)
-                    if self._party_duel_active
-                    else self._match_winner_name()
-                )
+                winner = self._match_winner_name()
                 if winner is not None:
-                    if self._party_duel_active:
-                        self._finish_party_duel(winner)
-                    else:
-                        self.show_game_over(winner)
+                    self.show_game_over(winner)
                     return
                 if self.game_mode == ZOMBIES_MODE:
                     self._zombie_round_acted.add(self.active)
@@ -7441,16 +7726,9 @@ class CrashOutApp(tk.Tk):
                 for line in tick_turn_cooldowns(self.players, self.active):
                     self.append_log("  " + line)
                 self._record_new_deaths(before_hp, "Turn effects")
-                winner = (
-                    check_winner(self.players)
-                    if self._party_duel_active
-                    else self._match_winner_name()
-                )
+                winner = self._match_winner_name()
                 if winner is not None:
-                    if self._party_duel_active:
-                        self._finish_party_duel(winner)
-                    else:
-                        self.show_game_over(winner)
+                    self.show_game_over(winner)
                     return
                 if self.game_mode == ZOMBIES_MODE:
                     self._zombie_round_acted.add(self.active)
@@ -7461,6 +7739,7 @@ class CrashOutApp(tk.Tk):
         self.show_play(f"Turn — {self.players[self.active].name}")
 
     def show_game_over(self, winner: str | None) -> None:
+        self._award_survival_match_win(winner)
         self._record_match_leaderboard(winner)
         self._screen = "game_over"
         self._game_over_winner = winner
@@ -7513,11 +7792,24 @@ class CrashOutApp(tk.Tk):
             size=22,
             pady=(0, 6),
         )
+        if self.game_mode == SURVIVAL_DRAFT_MODE:
+            balances = "\n".join(
+                f"{player.name}: {player.jelly_beans} Jelly Beans"
+                for player in self.players
+            )
+            self._menu_text(
+                center,
+                balances,
+                bg,
+                fg=fg,
+                size=16,
+                pady=(4, 8),
+            )
         if zombies_mode:
             msg = (
-                "All zombies have been defeated!"
+                "All Zombies have been defeated!"
                 if human_won
-                else "The zombies eliminated all players."
+                else "The Zombies eliminated all players."
             )
             self._menu_text(
                 center,
@@ -7539,7 +7831,7 @@ class CrashOutApp(tk.Tk):
             )
         for index, p in enumerate(self.players):
             team_label = ""
-            if self.game_mode == "Teams" and index < len(self.team_assignments):
+            if self.team_mode and index < len(self.team_assignments):
                 team_label = f" ({self.team_display_names[self.team_assignments[index]]})"
             if p.alive:
                 status = "∞ HP" if p.cheats_enabled else f"{p.hp}/{p.max_hp} HP"

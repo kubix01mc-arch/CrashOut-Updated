@@ -47,6 +47,16 @@ GAMBLE_WHIFF_DAMAGE = 2
 GAMBLE_WHIFF_HEAL = 1
 ROULETTE_KILL_CHANCE = 1 / 6
 BOT_NAME = "bot"
+CASEOH_CHARACTER = "Rogue"
+OALGO_CHARACTER = "Tank"
+SPEED_CHARACTER = "Assassin"
+KREEKCRAFT_CHARACTER = "Mage"
+JUPITER_CHARACTERS = (
+    CASEOH_CHARACTER,
+    OALGO_CHARACTER,
+    SPEED_CHARACTER,
+    KREEKCRAFT_CHARACTER,
+)
 HP_MIN, HP_MAX = 1, 1000000
 PP_MIN, PP_MAX = 1, 999
 TURN_DELAY_MS = 500
@@ -342,6 +352,9 @@ class Player:
     freeze_card_cooling_ids: set[int] = field(default_factory=set)
     freeze_cooldown_turns: dict[int, int] = field(default_factory=dict)
     cheats_enabled: bool = False
+    character: str | None = None
+    is_keis: bool = False
+    jelly_beans: int | None = None
 
     @property
     def alive(self) -> bool:
@@ -1125,6 +1138,88 @@ def make_bot_deck(power_points: int, deck_size: int = DECK_SIZE) -> list[Card]:
     return deck
 
 
+def make_random_crafted_deck(
+    power_points: int,
+    *,
+    vs_bot: bool,
+    deck_size: int = DECK_SIZE,
+    excluded_specials: set[str] | None = None,
+) -> list[Card]:
+    craftable_slots = deck_size - 1
+    special_flags = [
+        "heavy_hit",
+        "shields",
+        "poisons",
+        "lava",
+        "reaper",
+        "vampire",
+        "cure",
+        "freeze",
+        "gamble",
+        "lullaby",
+        "smoke",
+    ]
+    if not vs_bot and power_points > STEAL_PP_COST:
+        special_flags.append("steals")
+    if excluded_specials:
+        special_flags = [
+            flag for flag in special_flags if flag not in excluded_specials
+        ]
+    unique_count = min(
+        MAX_UNIQUE_CARDS_IN_DECK,
+        craftable_slots,
+        len(special_flags),
+    )
+    chosen_specials = random.sample(special_flags, unique_count)
+    cards: list[Card] = []
+
+    for slot, flag in enumerate(chosen_specials, start=1):
+        damage = 0
+        if flag == "steals":
+            damage = random.randint(0, stat_budget(power_points, True))
+        elif flag == "heavy_hit":
+            damage = random.randint(0, power_points)
+        elif flag == "poisons":
+            damage = power_points
+        elif flag == "vampire":
+            damage = random.randint(1, power_points)
+        card = craft_card(
+            slot,
+            damage,
+            power_points,
+            cards,
+            **{flag: True},
+            deck_size=deck_size,
+        )
+        cards.append(card)
+
+    for slot in range(len(cards) + 1, craftable_slots + 1):
+        used_archetypes = {card_archetype(card) for card in cards}
+        buckets = list(range(11))
+        if not allows_duplicate_archetypes(deck_size):
+            buckets = [
+                bucket
+                for bucket in buckets
+                if name_for_split(
+                    round(power_points * bucket / 10),
+                    power_points - round(power_points * bucket / 10),
+                    power_points,
+                )
+                not in used_archetypes
+            ]
+        bucket = random.choice(buckets or list(range(11)))
+        damage = round(power_points * bucket / 10)
+        card = craft_card(
+            slot,
+            damage,
+            power_points,
+            cards,
+            deck_size=deck_size,
+        )
+        cards.append(card)
+    return cards
+
+
 def normalize_hand_ids(hand: list[Card]) -> list[Card]:
     """Assign ids 1..n for cooldown tracking on a dealt hand."""
     normalized: list[Card] = []
@@ -1251,8 +1346,11 @@ def apply_damage(
         return []
     if execute:
         damage = target.hp
-    elif target.freeze_skip_turns > 0 or source_frozen:
-        damage = (damage + 1) // 2
+    else:
+        if target.freeze_skip_turns > 0 or source_frozen:
+            damage = (damage + 1) // 2
+        if target.character == OALGO_CHARACTER:
+            damage = (damage + 1) // 2
     if target.cheats_enabled and not execute:
         return [f"{target.name}'s DEBUG immunity blocks {damage} damage."]
     if (
@@ -1481,6 +1579,8 @@ def resolve_card(
         else:
             damage, heal = GAMBLE_WHIFF_DAMAGE, GAMBLE_WHIFF_HEAL
             outcome = "whiffs"
+        if caster.character == CASEOH_CHARACTER:
+            damage *= 2
         if target_idx != active:
             logs.extend(
                 apply_damage(
@@ -1571,6 +1671,8 @@ def resolve_card(
         return logs
 
     damage, heal = effective_card_stats(card)
+    if caster.character == CASEOH_CHARACTER:
+        damage *= 2
 
     if card.heal_any:
         logs.extend(apply_heal(target, card.heal, source_frozen=source_frozen))

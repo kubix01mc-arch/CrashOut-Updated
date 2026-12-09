@@ -2,8 +2,27 @@
 
 The Tkinter window has **Host Online** and **Join by 6-digit Code** buttons. Online
 matches use the existing WebSocket game server in this repository.
-Browser matches use the same eleven special-card effects and turn-status rules
-as the windowed game.
+Browser matches use the same special-card effects and turn-status rules as the
+windowed game.
+
+## Browser game modes
+
+Browser rooms support Standard solo and team battles, Survival Draft, and
+cooperative Zombie Tower. Standard teams use player-entered team names; in
+Survival Draft, Jelly Bean balances persist by player name (locally in SQLite
+and on Vercel through Redis), and players can auction and trade cards. Zombie
+Tower assigns randomized Rogue, Tank, Assassin, and Mage roles and advances
+through floors of Zombies. The browser card lab includes Freeze and the other
+special-card effects, Random Deck and host-controlled Random All. Players can
+import and export deck JSON files. Active players can surrender; match duration
+is shown in-game and in the result screen. Standard matches randomize the first
+player and record wins, kills, and damage on the Leaderboards screen. Local
+leaderboards use SQLite; Vercel leaderboards use the connected Redis database.
+
+Random All is available to the host before another player has started crafting;
+it creates every deck and starts the match immediately. Deck import/export is
+available during Card Lab, and imported power points update the room's crafting
+budget as they do in the desktop game.
 
 ## Run on macOS
 

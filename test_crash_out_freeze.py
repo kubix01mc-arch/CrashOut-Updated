@@ -252,8 +252,9 @@ class FreezeCardTests(unittest.TestCase):
         shown_turns: list[str] = []
         app.players = players
         app.active = 0
+        app.game_mode = "Standard"
+        app.team_mode = False
         app._borrows = []
-        app._party_duel_active = False
         app._snapshot_hp = lambda: [player.hp for player in players]
         app._record_new_deaths = lambda *_args: None
         app.append_log = logs.append
@@ -393,8 +394,8 @@ class FreezeCardTests(unittest.TestCase):
         app.players = players
         app.active = 0
         app._borrows = []
-        app._party_duel_active = False
         app.game_mode = "Standard"
+        app.team_mode = False
         app._snapshot_hp = lambda: [player.hp for player in players]
         app._record_new_deaths = lambda *_args: None
         app.append_log = logs.append
