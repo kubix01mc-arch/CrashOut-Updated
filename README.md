@@ -9,7 +9,7 @@ Use Python 3.10 or newer. From the downloaded project folder, install all
 runtime dependencies and launch the graphical desktop game:
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m pip install -r requirements-windowed-online.txt
 python play.py
 ```
 
